@@ -6,8 +6,10 @@ import {
   PatternId,
   PySdkRuleId,
   TsSdkRuleId,
+  SecurityRuleId,
   ALL_PY_SDK_RULE_IDS,
   ALL_TS_SDK_RULE_IDS,
+  ALL_SECURITY_RULE_IDS,
   Confidence,
 } from './types';
 import { applyRules, applyPySdkRules, applyTsSdkRules } from './rules';
@@ -17,6 +19,7 @@ import { regexFallbackTokens } from './py-fallback';
 import { parseSuppressions } from './suppress';
 import { IgnoreMatcher } from './ignore';
 import { detectMcpSdk, detectTsSdk, SdkDetection, TsSdkDetection } from './sdk-detect';
+import { inspectTextSecurity, inspectHiddenUnicodeLines } from './security';
 
 const SKIP_DIRS = new Set(['node_modules', '.git', '__pycache__', 'dist', 'build']);
 const TS_EXT = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
@@ -53,6 +56,14 @@ export interface ScanOptions {
   tsSdkMode?: TsSdkMode;
   /** the TS_SDK_V1 rules to evaluate; defaults to all of them */
   tsSdkEnabled?: Set<TsSdkRuleId>;
+  /**
+   * Run the deterministic SEC_* security checks on source code and SKILL.md
+   * files (0.16.0). Defaults to true; pass `false` (`--no-security`) for pure
+   * protocol checks only.
+   */
+  security?: boolean;
+  /** the SEC_* rules to evaluate; defaults to all of them */
+  securityEnabled?: Set<SecurityRuleId>;
 }
 
 export type PythonMode = 'ast' | 'regex' | 'none' | 'n/a';
@@ -124,7 +135,7 @@ export class ScanError extends Error {}
 interface ScanFile {
   abs: string;
   rel: string;
-  lang: 'ts' | 'py';
+  lang: 'ts' | 'py' | 'skill';
 }
 
 /** Strip a leading UTF-8 BOM so line 1 and AST parsing behave correctly. */
@@ -136,14 +147,15 @@ function toPosix(p: string): string {
   return p.split(path.sep).join('/');
 }
 
-function classify(name: string): 'ts' | 'py' | null {
+function classify(name: string, includeSkill: boolean): 'ts' | 'py' | 'skill' | null {
+  if (includeSkill && name === 'SKILL.md') return 'skill';
   const ext = path.extname(name).toLowerCase();
   if (TS_EXT.has(ext)) return 'ts';
   if (PY_EXT.has(ext)) return 'py';
   return null;
 }
 
-function walk(root: string, ignore: IgnoreMatcher): ScanFile[] {
+function walk(root: string, ignore: IgnoreMatcher, includeSkill: boolean): ScanFile[] {
   const files: ScanFile[] = [];
   const stack: string[] = [root];
 
@@ -165,7 +177,7 @@ function walk(root: string, ignore: IgnoreMatcher): ScanFile[] {
         continue;
       }
       if (!e.isFile()) continue;
-      const lang = classify(e.name);
+      const lang = classify(e.name, includeSkill);
       if (!lang) continue;
       if (ignore.matches(rel)) continue;
       files.push({ abs: full, rel, lang });
@@ -174,7 +186,7 @@ function walk(root: string, ignore: IgnoreMatcher): ScanFile[] {
   return files;
 }
 
-function collectFiles(roots: string[], ignore: IgnoreMatcher): ScanFile[] {
+function collectFiles(roots: string[], ignore: IgnoreMatcher, includeSkill: boolean): ScanFile[] {
   const all: ScanFile[] = [];
   const seen = new Set<string>();
   for (const root of roots) {
@@ -187,10 +199,10 @@ function collectFiles(roots: string[], ignore: IgnoreMatcher): ScanFile[] {
     }
     let found: ScanFile[];
     if (stat.isFile()) {
-      const lang = classify(abs);
+      const lang = classify(path.basename(abs), includeSkill);
       found = lang ? [{ abs, rel: path.basename(abs), lang }] : [];
     } else {
-      found = walk(abs, ignore);
+      found = walk(abs, ignore, includeSkill);
     }
     for (const f of found) {
       const key = path.normalize(f.abs).toLowerCase();
@@ -204,7 +216,9 @@ function collectFiles(roots: string[], ignore: IgnoreMatcher): ScanFile[] {
 }
 
 export function scan(roots: string[], opts: ScanOptions): ScanResult {
-  const files = collectFiles(roots, opts.ignore);
+  const securityEnabled = opts.securityEnabled ?? new Set<SecurityRuleId>(ALL_SECURITY_RULE_IDS);
+  const securityActive = opts.security !== false && securityEnabled.size > 0;
+  const files = collectFiles(roots, opts.ignore, securityActive);
   const maxBytes = opts.maxFileSizeKb > 0 ? opts.maxFileSizeKb * 1024 : Infinity;
   const skippedLargeFiles: string[] = [];
 
@@ -305,6 +319,52 @@ export function scan(roots: string[], opts: ScanOptions): ScanResult {
     );
   };
 
+  const emitSecurityForSource = (
+    f: ScanFile,
+    lines: string[],
+    tokens: Token[],
+    source: NonNullable<Finding['source']>,
+  ) => {
+    if (!securityActive) return;
+    const secFindings: Finding[] = [];
+    const seenSec = new Set<string>();
+    const addSec = (fnd: Finding) => {
+      const key =
+        fnd.patternId === 'SEC_HIDDEN_UNICODE'
+          ? `${fnd.line}|${fnd.patternId}`
+          : `${fnd.line}|${fnd.column ?? 0}|${fnd.patternId}`;
+      if (seenSec.has(key)) return;
+      seenSec.add(key);
+      secFindings.push(fnd);
+    };
+    for (const fnd of inspectHiddenUnicodeLines(lines, {
+      file: f.rel,
+      absPath: f.abs,
+      mode: 'scan',
+      enabled: securityEnabled,
+      source,
+      sourceLines: lines,
+    })) {
+      addSec(fnd);
+    }
+    for (const t of tokens) {
+      if (t.kind !== 'string' || t.importModule) continue;
+      for (const fnd of inspectTextSecurity(t.value, {
+        file: f.rel,
+        absPath: f.abs,
+        startLine: t.line,
+        startColumn: t.col ?? 1,
+        mode: 'scan',
+        enabled: securityEnabled,
+        source,
+        sourceLines: lines,
+      })) {
+        addSec(fnd);
+      }
+    }
+    pushFindings(lines, secFindings);
+  };
+
   // TypeScript / JavaScript
   const tsFiles = files.filter((f) => f.lang === 'ts');
   for (const f of tsFiles) {
@@ -319,6 +379,7 @@ export function scan(roots: string[], opts: ScanOptions): ScanResult {
     }
     emitForFile(f, lines, tokens, 'ts-morph');
     emitTsSdkForFile(f, lines, tokens);
+    emitSecurityForSource(f, lines, tokens, 'ts-morph');
   }
 
   // Python
@@ -333,8 +394,10 @@ export function scan(roots: string[], opts: ScanOptions): ScanResult {
         const text = readText(f);
         if (text === null) continue;
         const lines = text.split(/\r?\n/);
-        emitForFile(f, lines, batch[f.abs] || [], 'python-ast');
-        emitPySdkForFile(f, lines, batch[f.abs] || [], 'python-ast');
+        const tokens = batch[f.abs] || [];
+        emitForFile(f, lines, tokens, 'python-ast');
+        emitPySdkForFile(f, lines, tokens, 'python-ast');
+        emitSecurityForSource(f, lines, tokens, 'python-ast');
       }
     } else if (opts.pythonFallback) {
       pythonMode = 'regex';
@@ -345,9 +408,29 @@ export function scan(roots: string[], opts: ScanOptions): ScanResult {
         const tokens = regexFallbackTokens(text);
         emitForFile(f, lines, tokens, 'regex');
         emitPySdkForFile(f, lines, tokens, 'regex');
+        emitSecurityForSource(f, lines, tokens, 'regex');
       }
     } else {
       pythonMode = 'none';
+    }
+  }
+
+  // SKILL.md files (Agent Skills / Agent Plugins instructions)
+  if (securityActive) {
+    for (const f of files) {
+      if (f.lang !== 'skill') continue;
+      const text = readText(f);
+      if (text === null) continue;
+      const lines = text.split(/\r?\n/);
+      pushFindings(
+        lines,
+        inspectTextSecurity(text, {
+          file: f.rel,
+          absPath: f.abs,
+          mode: 'scan',
+          enabled: securityEnabled,
+        }),
+      );
     }
   }
 

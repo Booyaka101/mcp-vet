@@ -61,13 +61,16 @@
     "plugin",
     "typescript-sdk",
     "python-sdk",
-    "codemod"
+    "codemod",
+    "security",
+    "tool-poisoning",
+    "prompt-injection"
   ],
   "license": "MIT",
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
     "prepare": "npm run build",
-    "test": "npm run build && node --test test/scan.test.mjs test/probe.test.mjs test/plugin.test.mjs test/py-sdk.test.mjs test/ts-sdk.test.mjs"
+    "test": "npm run build && node --test test/scan.test.mjs test/probe.test.mjs test/plugin.test.mjs test/py-sdk.test.mjs test/ts-sdk.test.mjs test/security.test.mjs"
   },
   "dependencies": {
     "commander": "^15.0.0",

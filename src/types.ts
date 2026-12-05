@@ -233,8 +233,33 @@ export const ALL_TS_SDK_RULE_IDS: TsSdkRuleId[] = [
   'TS_SDK_V1_ISOMORPHIC_HEADERS',
 ];
 
-/** Any violation id — static pattern, runtime probe category, plugin rule, or SDK migration rule. */
-export type ViolationId = PatternId | RuntimeRuleId | PluginRuleId | PySdkRuleId | TsSdkRuleId;
+/**
+ * Security checks for MCP tool metadata, SKILL.md instructions, and source
+ * strings (added in 0.16.0 — 100% deterministic, zero LLM calls).
+ *
+ * Mapped per command so each subcommand's reporters and `--fail-on` gates
+ * tally them accurately: ERROR/WARN in `mcp-vet probe`, BREAKING/DEPRECATED
+ * in `mcp-vet plugin` and static `mcp-vet` scans.
+ */
+export type SecurityRuleId =
+  | 'SEC_HIDDEN_UNICODE'
+  | 'SEC_TOOL_POISONING'
+  | 'SEC_SENSITIVE_PATH_EXFIL';
+
+export const ALL_SECURITY_RULE_IDS: SecurityRuleId[] = [
+  'SEC_HIDDEN_UNICODE',
+  'SEC_TOOL_POISONING',
+  'SEC_SENSITIVE_PATH_EXFIL',
+];
+
+/** Any violation id — static pattern, runtime probe category, plugin rule, SDK migration rule, or security rule. */
+export type ViolationId =
+  | PatternId
+  | RuntimeRuleId
+  | PluginRuleId
+  | PySdkRuleId
+  | TsSdkRuleId
+  | SecurityRuleId;
 
 /**
  * A normalized syntactic token emitted by a language analyzer. Every analyzer

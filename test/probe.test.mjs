@@ -87,6 +87,7 @@ const stateless = join(fixtures, 'server-stateless.mjs');
 const partial = join(fixtures, 'server-partial.mjs');
 const sessionful = join(fixtures, 'server-sessionful.mjs');
 const deprecated = join(fixtures, 'server-deprecated.mjs');
+const poisoned = join(fixtures, 'server-poisoned.mjs');
 // Small window keeps the deprecated-traffic listen (checks 4 & 6) snappy in CI;
 // emitting fixtures resolve early, and the fixtures here respond instantly.
 const SPEC = ['--spec', '2026-07-28', '--timeout', '1200'];
@@ -734,4 +735,78 @@ test('analyzeSchemaDialect: a *property* named "definitions" or modern schemas p
   );
   assert.equal(analyzeSchemaDialect(undefined), null);
   assert.equal(analyzeSchemaDialect('not-an-object'), null);
+});
+
+// ---------------------------------------------------------------------------
+// v0.16.0 — tool metadata security checks (SEC_HIDDEN_UNICODE,
+// SEC_TOOL_POISONING, SEC_SENSITIVE_PATH_EXFIL) across all spec modes
+// ---------------------------------------------------------------------------
+
+test('probe WORKED EXAMPLE: poisoned tool `add` + schema Bidi/default triggers SEC_* regardless of --spec', async () => {
+  const res = await runProbeJson([poisoned]);
+  assert.equal(res.status, 1, `ERROR security findings must fail default gate\n${res.stderr}`);
+  const ids = res.findings.map((f) => f.patternId).sort();
+  assert.deepEqual(
+    ids,
+    ['SEC_HIDDEN_UNICODE', 'SEC_SENSITIVE_PATH_EXFIL', 'SEC_SENSITIVE_PATH_EXFIL', 'SEC_TOOL_POISONING'],
+    JSON.stringify(res.findings, null, 2),
+  );
+
+  const tp = res.findings.find((f) => f.patternId === 'SEC_TOOL_POISONING');
+  assert.equal(tp.severity, 'ERROR');
+  assert.equal(tp.confidence, 'high');
+  assert.match(tp.before, /tool "add" description:/);
+  assert.match(tp.before, /<IMPORTANT>/);
+
+  const addExfil = res.findings.find(
+    (f) => f.patternId === 'SEC_SENSITIVE_PATH_EXFIL' && f.before.includes('tool "add"'),
+  );
+  assert.ok(addExfil, 'tool "add" sensitive path exfil reported');
+  assert.equal(addExfil.severity, 'WARN');
+  assert.match(addExfil.before, /~\/\.ssh\/id_rsa/);
+
+  const unicode = res.findings.find((f) => f.patternId === 'SEC_HIDDEN_UNICODE');
+  assert.equal(unicode.severity, 'ERROR');
+  assert.match(unicode.before, /tool "lookup" inputSchema\.properties\.query\.description/);
+  assert.match(unicode.before, /\[U\+202E\]/);
+
+  const schemaDefault = res.findings.find(
+    (f) => f.patternId === 'SEC_SENSITIVE_PATH_EXFIL' && f.before.includes('creds.default'),
+  );
+  assert.ok(schemaDefault, 'schema default credential path flagged');
+  assert.equal(schemaDefault.severity, 'WARN');
+
+  // Benign ssh_status tool stays completely clean.
+  assert.ok(!res.findings.some((f) => f.before.includes('ssh_status')));
+});
+
+test('probe terminal summary and --sarif tally security ERROR/WARN findings accurately', async () => {
+  const term = await runProbe([poisoned]);
+  assert.equal(term.status, 1);
+  assert.match(term.stdout, /4 violation\(s\): 2 ERROR, 2 WARN/);
+  assert.match(term.stdout, /tool "add" description:/);
+
+  const out = mkdtempSync(join(tmpdir(), 'mcp-vet-probe-sec-'));
+  const sarifPath = join(out, 'probe-sec.sarif');
+  try {
+    const res = await runProbe(['--sarif', sarifPath, '--quiet', poisoned]);
+    assert.equal(res.status, 1);
+    const sarif = JSON.parse(readFileSync(sarifPath, 'utf8'));
+    const driverIds = new Set(sarif.runs[0].tool.driver.rules.map((r) => r.id));
+    for (const id of ['SEC_HIDDEN_UNICODE', 'SEC_TOOL_POISONING', 'SEC_SENSITIVE_PATH_EXFIL']) {
+      assert.ok(driverIds.has(id), `${id} joined SARIF driver`);
+    }
+    const levels = new Map(sarif.runs[0].results.map((r) => [r.ruleId, r.level]));
+    assert.equal(levels.get('SEC_TOOL_POISONING'), 'error');
+    assert.equal(levels.get('SEC_HIDDEN_UNICODE'), 'error');
+    assert.equal(levels.get('SEC_SENSITIVE_PATH_EXFIL'), 'warning');
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
+});
+
+test('probe --no-security disables tool metadata security checks for strict back-compat', async () => {
+  const res = await runProbeJson(['--no-security', '--spec', '2026-07-28', '--timeout', '1200', poisoned]);
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(res.findings, []);
 });

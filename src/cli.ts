@@ -9,9 +9,11 @@ import {
   ALL_PATTERN_IDS,
   ALL_PY_SDK_RULE_IDS,
   ALL_TS_SDK_RULE_IDS,
+  ALL_SECURITY_RULE_IDS,
   PatternId,
   PySdkRuleId,
   TsSdkRuleId,
+  SecurityRuleId,
   Confidence,
 } from './types';
 import { getVersion } from './constants';
@@ -37,11 +39,12 @@ function fail(msg: string): never {
   process.exit(2);
 }
 
-type AnyRuleId = PatternId | PySdkRuleId | TsSdkRuleId;
+type AnyRuleId = PatternId | PySdkRuleId | TsSdkRuleId | SecurityRuleId;
 const ALL_RULE_IDS: AnyRuleId[] = [
   ...ALL_PATTERN_IDS,
   ...ALL_PY_SDK_RULE_IDS,
   ...ALL_TS_SDK_RULE_IDS,
+  ...ALL_SECURITY_RULE_IDS,
 ];
 
 function parsePatternIds(raw: string | undefined): AnyRuleId[] | undefined {
@@ -166,6 +169,7 @@ function scanMain(): void {
       'auto',
     )
     .option('--no-ts-sdk', 'disable the TS_SDK_V1 rule group entirely (pre-0.14.0 output)')
+    .option('--no-security', 'disable the SEC_* prompt-injection / tool-poisoning / hidden-Unicode checks')
     .option('--config <path>', 'path to a config file (.mcpvetrc.json)')
     .option('--fix', 'auto-apply the safe mechanical fixes in place (currently: -32002 → -32602)')
     .option('--dry-run', 'with --fix: print the rewrites that would be made, without changing files')
@@ -182,15 +186,14 @@ function scanMain(): void {
         '  plugin [options] <dir>         vet an Agent Plugins 1.0 package: plugin.json/mcp.json against the vendored',
         '                                 1.0.0 schemas (offline), single-token stdio commands, cwd containment,',
         '                                 reserved env names, remote URL security, the deprecated HTTP+SSE transport,',
-        '                                 skills discovery layout — plus the 22 source rules over bundled server code',
+        '                                 skills discovery layout + SKILL.md security (SEC_*), and 22 source rules',
         '  fixtures [dir]                 write protocol-level conformance fixtures + CHECKLIST.md (default: ./mcp-vet-fixtures)',
         '  probe [options] <url|command>  connect to a RUNNING server and vet its wire behavior (alias: run)',
-        '                                 (JSON Schema 2020-12 dialect; with --spec-version 2026-07-28, also stateless',
-        '                                 readiness, the required server/discover RPC, and the -32602 resource error code;',
+        '                                 (JSON Schema 2020-12 dialect, tool-metadata security checks SEC_*, and with',
+        '                                 --spec-version 2026-07-28, stateless readiness, server/discover, -32602;',
         '                                 with --spec 2026-07-28, ALSO the thirteen-check compliance suite: stateless-*,',
         '                                 required-headers, deprecated-sampling/roots/logging, resultType/cacheable',
-        '                                 fields, renumbered error codes, ping removal, and the authorization-server',
-        '                                 metadata checks dcr-still-advertised / auth-metadata-missing-iss)',
+        '                                 fields, renumbered error codes, ping removal, and auth-server checks)',
       ].join('\n'),
     )
     .showHelpAfterError();
@@ -211,6 +214,7 @@ function scanMain(): void {
     pyFallback: boolean;
     pySdk: string | boolean;
     tsSdk: string | boolean;
+    security: boolean;
     config?: string;
     fix?: boolean;
     dryRun?: boolean;
@@ -263,14 +267,18 @@ function scanMain(): void {
     ALL_PY_SDK_RULE_IDS.includes(id as PySdkRuleId);
   const isTsSdk = (id: AnyRuleId): id is TsSdkRuleId =>
     ALL_TS_SDK_RULE_IDS.includes(id as TsSdkRuleId);
+  const isSecurity = (id: AnyRuleId): id is SecurityRuleId =>
+    ALL_SECURITY_RULE_IDS.includes(id as SecurityRuleId);
 
   let enabled = new Set<PatternId>(ALL_PATTERN_IDS);
   let pySdkEnabled = new Set<PySdkRuleId>(ALL_PY_SDK_RULE_IDS);
   let tsSdkEnabled = new Set<TsSdkRuleId>(ALL_TS_SDK_RULE_IDS);
+  let securityEnabled = new Set<SecurityRuleId>(ALL_SECURITY_RULE_IDS);
   if (only && only.length) {
     enabled = new Set(only.filter(isPattern));
     pySdkEnabled = new Set(only.filter(isPySdk));
     tsSdkEnabled = new Set(only.filter(isTsSdk));
+    securityEnabled = new Set(only.filter(isSecurity));
   }
   // `disable` always applies on top — so a CLI --disable still narrows a config `only`.
   if (disable && disable.length) {
@@ -278,9 +286,15 @@ function scanMain(): void {
       if (isPattern(id)) enabled.delete(id);
       if (isPySdk(id)) pySdkEnabled.delete(id);
       if (isTsSdk(id)) tsSdkEnabled.delete(id);
+      if (isSecurity(id)) securityEnabled.delete(id);
     }
   }
-  if (enabled.size === 0 && pySdkEnabled.size === 0 && tsSdkEnabled.size === 0) {
+  if (
+    enabled.size === 0 &&
+    pySdkEnabled.size === 0 &&
+    tsSdkEnabled.size === 0 &&
+    securityEnabled.size === 0
+  ) {
     fail('no rules enabled after applying --only/--disable.');
   }
 
@@ -304,6 +318,12 @@ function scanMain(): void {
     fromCli('tsSdk') ? opts.tsSdk : config.tsSdk ?? opts.tsSdk,
     tsSdkEnabled.size === 0,
   );
+  const securityFlag = fromCli('security')
+    ? opts.security
+    : config.security != null
+      ? config.security
+      : opts.security;
+  const security = securityFlag !== false && securityEnabled.size > 0;
 
   const maxKbRaw = Number(opts.maxFileSize);
   if (!Number.isFinite(maxKbRaw) || maxKbRaw < 0) fail(`invalid --max-file-size "${opts.maxFileSize}".`);
@@ -349,6 +369,8 @@ function scanMain(): void {
       pySdkEnabled,
       tsSdkMode,
       tsSdkEnabled,
+      security,
+      securityEnabled,
     });
   } catch (err) {
     if (err instanceof ScanError) fail(err.message);

@@ -12,6 +12,9 @@ export const SPEC_URL =
  * The exact sentences every rule cites are pinned in docs/SPEC-2026-07-28.md.
  */
 export const CHANGELOG_URL = 'https://modelcontextprotocol.io/specification/2026-07-28/changelog';
+/** MCP 2026-07-28 Security Best Practices — canonical reference for SEC_* checks. */
+export const SECURITY_BEST_PRACTICES_URL =
+  'https://modelcontextprotocol.io/specification/2026-07-28/basic/security_best_practices';
 /** Registry of Deprecated features — the source of truth for removal windows. */
 export const DEPRECATED_REGISTRY_URL = 'https://modelcontextprotocol.io/specification/2026-07-28/deprecated';
 export const SEP_2106_URL = 'https://modelcontextprotocol.io/seps/2106-json-schema-2020-12';

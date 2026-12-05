@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { PatternId, PySdkRuleId, TsSdkRuleId, Confidence } from './types';
+import { PatternId, PySdkRuleId, TsSdkRuleId, SecurityRuleId, Confidence } from './types';
 
 export type FailOn = 'breaking' | 'any' | 'none';
 
@@ -9,7 +9,7 @@ export type SdkGroupConfig = 'auto' | 'v1' | 'v2' | 'off';
 export type PySdkConfig = SdkGroupConfig;
 
 /** Any rule id accepted by `only` / `disable`. */
-export type ConfigRuleId = PatternId | PySdkRuleId | TsSdkRuleId;
+export type ConfigRuleId = PatternId | PySdkRuleId | TsSdkRuleId | SecurityRuleId;
 
 export interface Config {
   ignore?: string[];
@@ -23,6 +23,8 @@ export interface Config {
   pySdk?: SdkGroupConfig;
   /** TS_SDK_V1 group gate — same values as --ts-sdk, plus 'off' (--no-ts-sdk) */
   tsSdk?: SdkGroupConfig;
+  /** SEC_* prompt-injection / tool-poisoning / hidden-Unicode checks (default true) */
+  security?: boolean;
 }
 
 const CONFIG_NAMES = ['.mcpvetrc.json', 'mcp-vet.config.json'];

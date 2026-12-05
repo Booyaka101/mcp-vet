@@ -27,7 +27,7 @@ export async function runProbeCli(argv: string[]): Promise<number> {
   program
     .name('mcp-vet probe')
     .description(
-      'Connect to a RUNNING MCP server (stdio command or Streamable HTTP URL) and vet its wire behavior: JSON Schema dialect of tool schemas (SEP-2106) and, with --spec-version 2026-07-28, stateless-protocol readiness, the required server/discover RPC (SEP-2575), and the -32002 → -32602 resource error-code change. Add --spec 2026-07-28 to ALSO run the thirteen-check compliance suite: stateless-no-session, stateless-no-init, required-headers, the deprecated-sampling/roots/logging warnings, resultType/cacheable-field checks, renumbered error codes, the ping removal, the authorization-server metadata checks (dcr-still-advertised, auth-metadata-missing-iss), and the legacy HTTP+SSE transport sniff (legacy-sse-transport).',
+      'Connect to a RUNNING MCP server (stdio command or Streamable HTTP URL) and vet its wire behavior: JSON Schema dialect of tool schemas (SEP-2106), deterministic tool-metadata security checks (SEC_HIDDEN_UNICODE, SEC_TOOL_POISONING, SEC_SENSITIVE_PATH_EXFIL unless --no-security), and, with --spec-version 2026-07-28, stateless-protocol readiness, the required server/discover RPC (SEP-2575), and the -32002 → -32602 resource error-code change. Add --spec 2026-07-28 to ALSO run the thirteen-check compliance suite.',
     )
     .argument('<target...>', 'server URL (http/https) or a command + args to spawn (stdio)')
     .option(
@@ -40,6 +40,7 @@ export async function runProbeCli(argv: string[]): Promise<number> {
       `shorthand for --spec-version that ALSO runs the extra compliance suite (stateless-no-session, stateless-no-init, required-headers, deprecated-sampling/roots/logging): ${SPEC_VERSIONS.join(' | ')}`,
     )
     .option('--timeout <ms>', 'per-request timeout in milliseconds', '8000')
+    .option('--no-security', 'disable tool metadata security checks (SEC_HIDDEN_UNICODE, SEC_TOOL_POISONING, SEC_SENSITIVE_PATH_EXFIL)')
     .option('--fail-on <level>', `exit non-zero on: ${FAILON_VALUES.join(' | ')}`, 'breaking')
     .option('--json', 'print findings as a JSON array to stdout (notices go to stderr)')
     .option('--sarif [file]', 'write a SARIF 2.1.0 report (default file: mcp-vet.sarif)')
@@ -62,6 +63,7 @@ export async function runProbeCli(argv: string[]): Promise<number> {
     specVersion: string;
     spec?: string;
     timeout: string;
+    security: boolean;
     failOn: string;
     json?: boolean;
     sarif?: string | boolean;
@@ -107,7 +109,7 @@ export async function runProbeCli(argv: string[]): Promise<number> {
 
   let result;
   try {
-    result = await probeServer(target, { specVersion, timeoutMs, specChecks });
+    result = await probeServer(target, { specVersion, timeoutMs, specChecks, security: opts.security });
   } catch (err) {
     if (err instanceof ProbeError) fail(err.message);
     throw err;
