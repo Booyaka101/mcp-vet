@@ -810,3 +810,19 @@ test('probe --no-security disables tool metadata security checks for strict back
   assert.equal(res.status, 0, res.stderr);
   assert.deepEqual(res.findings, []);
 });
+
+test('HTTP probe catches poisoned tool metadata over Streamable HTTP and respects --no-security', async () => {
+  const srv = await startHttpFixture('poisoned');
+  try {
+    const res = await runProbeJson(['--spec-version', '2026-07-28', srv.url]);
+    assert.equal(res.status, 1, res.stderr);
+    const ids = res.findings.map((f) => f.patternId).sort();
+    assert.deepEqual(ids, ['SEC_HIDDEN_UNICODE', 'SEC_SENSITIVE_PATH_EXFIL', 'SEC_TOOL_POISONING']);
+
+    const clean = await runProbeJson(['--no-security', '--spec-version', '2026-07-28', srv.url]);
+    assert.equal(clean.status, 0, clean.stderr);
+    assert.deepEqual(clean.findings, []);
+  } finally {
+    srv.kill();
+  }
+});

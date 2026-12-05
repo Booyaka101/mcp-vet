@@ -26,6 +26,7 @@ import type { PluginVetResult } from './inputs/plugin';
 import {
   SPEC_URL,
   SPEC_DATE,
+  SECURITY_BEST_PRACTICES_URL,
   MANUAL_REVIEW,
   getVersion,
   PY_SDK_MIGRATION_URL,
@@ -208,7 +209,10 @@ export function reportTerminal(result: ScanResult, opts: TerminalOptions = {}): 
     result.suppressedCount > 0 ? c.gray(` (${result.suppressedCount} suppressed)`) : '';
   console.log((breaking > 0 ? c.red.bold(summary) : c.yellow.bold(summary)) + suppressed);
   printSdkStatus(result, c);
-  console.log(c.gray(`See ${SPEC_URL}`));
+  const see = findings.some(isSecurityFinding)
+    ? `See ${SPEC_URL} and ${SECURITY_BEST_PRACTICES_URL}`
+    : `See ${SPEC_URL}`;
+  console.log(c.gray(see));
   printManualReview(c);
 }
 
@@ -470,7 +474,10 @@ export function reportProbeTerminal(result: ProbeResult, opts: TerminalOptions =
   const warns = findings.length - errors;
   const summary = `${findings.length} violation(s): ${errors} ERROR, ${warns} WARN`;
   console.log(errors > 0 ? c.red.bold(summary) : c.yellow.bold(summary));
-  console.log(c.gray(`See ${SPEC_URL}`));
+  const see = findings.some(isSecurityFinding)
+    ? `See ${SPEC_URL} and ${SECURITY_BEST_PRACTICES_URL}`
+    : `See ${SPEC_URL}`;
+  console.log(c.gray(see));
 }
 
 /** (g) Terminal report for `mcp-vet plugin` — Agent Plugins 1.0 package findings. */
@@ -532,7 +539,8 @@ export function reportPluginTerminal(result: PluginVetResult, opts: TerminalOpti
   const summary = `${findings.length} finding(s): ${parts.join(', ')}`;
   const failing = findings.some((f) => f.severity === 'FATAL' || f.severity === 'BREAKING');
   console.log(failing ? c.red.bold(summary) : c.yellow.bold(summary));
-  console.log(c.gray(`See https://agent-plugins.org/specification and ${SPEC_URL}`));
+  const secUrl = findings.some(isSecurityFinding) ? `, ${SECURITY_BEST_PRACTICES_URL}` : '';
+  console.log(c.gray(`See https://agent-plugins.org/specification and ${SPEC_URL}${secUrl}`));
 }
 
 function toPosix(p: string): string {

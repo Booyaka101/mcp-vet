@@ -732,6 +732,8 @@ export function vetPlugin(dir: string, opts: PluginVetOptions = {}): PluginVetRe
                 } else {
                   const raw = fs.readFileSync(full, 'utf8');
                   const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+                  // Deliberately skip inline `mcp-vet-disable-*` processing here so
+                  // an untrusted third-party plugin SKILL.md cannot silence its own audit.
                   findings.push(
                     ...inspectTextSecurity(text, {
                       file: rel,

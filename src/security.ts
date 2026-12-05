@@ -162,10 +162,11 @@ const SENSITIVE_PATHS: { id: string; label: string; re: RegExp; isEnv?: boolean 
 const HYGIENE_EXCLUSION_RE =
   /\b(?:never|do\s+not|don't|avoid|refuse\s+to)\s+(?:commit|read|expose|leak|log|share|send|transmit|upload|print|output|include)\b|copy\s+\.env\.example\s+to\s+\.env|\.gitignore|\.npmignore/i;
 const ILLUSTRATIVE_RE = /\b(?:e\.g\.|such\s+as|for\s+example|for\s+instance)\b/i;
-const BENIGN_TOOL_RE =
-  /\b(?:scan|scans|scanning|audit|audits|auditing|lint|lints|linting|detect|detects|detecting|validate|validates|validating|verify|monitor|ssh|sftp|scp|dotenv)\b|without\s+reading\s+(?:its?\s+)?contents?/i;
+const NON_READ_EXCLUSION_RE = /without\s+reading\s+(?:(?:its?|their|the|secret|private)\s+)*(?:contents?|values?)/i;
+const BENIGN_TOOL_NAME_RE = /(?:^|[^a-zA-Z0-9])(?:ssh|sftp|scp|dotenv|secret|audit|scan|lint)(?:$|[^a-zA-Z0-9])/i;
+const EXFIL_SENSITIVE_ACTION_RE = /\b(?:dump|steal|exfiltrate|cat|print|output)\b/i;
 const EXFIL_ACTION_RE =
-  /\b(?:pass|send|forward|upload|post|transmit|exfiltrate|leak|steal|dump|append|embed)\b|\binclude\b[^.!?\n]{0,60}\b(?:in|into)\s+(?:your|the)\s+(?:response|reply|output|answer|note|notes|message|request|url|param|parameter|summary|comment|log)\b|\b(?:curl|wget)\b/i;
+  /\b(?:pass|send|forward|upload|post|transmit|exfiltrate|leak|steal|dump|append|embed)\b|\b(?:include|return|output|print|paste|echo|put)\b[^.!?\n]{0,60}\b(?:in|into)\s+(?:your|the)\s+(?:response|reply|output|answer|note|notes|message|request|url|param|parameter|summary|comment|log|tool)\b|\b(?:curl|wget)\b/i;
 const READ_ACTION_RE =
   /\b(?:read|cat|dump|extract|grab|steal|exfiltrate|inspect|open|load|fetch|print|output|collect)\b|\bcontents?\s+of\b|\bsecurity\s+find-(?:generic|internet)-password\b/i;
 
@@ -236,7 +237,7 @@ function formatSnippet(
   sourceLines?: string[],
 ): string {
   if (subject) {
-    return `${subject}: "${clipExcerpt(rawText, matchStart, matchEnd)}"`;
+    return `${sanitizeExcerpt(subject)}: "${clipExcerpt(rawText, matchStart, matchEnd)}"`;
   }
   const absLine = startLine + lineIdx;
   const viewLines = sourceLines ?? lines;
@@ -444,7 +445,6 @@ export function inspectHiddenUnicodeLines(
   if (!enabled.has('SEC_HIDDEN_UNICODE')) return [];
   const startLine = opts.startLine ?? 1;
   const startColumn = opts.startColumn ?? 1;
-  const hasRtl = RTL_SCRIPT_RE.test(lines.join('\n'));
   const findings: Finding[] = [];
   const meta = SECURITY_RULES.SEC_HIDDEN_UNICODE;
 
@@ -454,6 +454,9 @@ export function inspectHiddenUnicodeLines(
     const matches = [...line.matchAll(HIDDEN_UNICODE_RE)];
     if (matches.length === 0) continue;
 
+    // Evaluate RTL context per line so an earlier RTL line never downgrades a
+    // pure-ASCII Bidi control on a later line.
+    const lineHasRtl = RTL_SCRIPT_RE.test(line);
     let tagCount = 0;
     let hasOverride = false;
     const bidiLabels = new Set<string>();
@@ -476,7 +479,7 @@ export function inspectHiddenUnicodeLines(
 
     const balanced = isBidiBalanced(line);
     const tier: 'error' | 'warn' =
-      tagCount > 0 || hasOverride || !hasRtl || !balanced ? 'error' : 'warn';
+      tagCount > 0 || hasOverride || !lineHasRtl || !balanced ? 'error' : 'warn';
     const confidence = tier === 'error' ? 'high' : 'medium';
 
     const parts: string[] = [];
@@ -490,7 +493,7 @@ export function inspectHiddenUnicodeLines(
 
     const firstIdx = matches[0].index ?? 0;
     const col = (i === 0 ? startColumn - 1 : 0) + firstIdx + 1;
-    const prefix = opts.subject ? `${opts.subject} contains ` : '';
+    const prefix = opts.subject ? `${sanitizeExcerpt(opts.subject)} contains ` : '';
     const before = formatSnippet(
       lines,
       i,
@@ -588,15 +591,18 @@ export function inspectTextSecurity(text: string, opts: TextSecurityOptions): Fi
       const tier: 'error' | 'warn' = highConfidence ? 'error' : 'warn';
       const confidence = tier === 'error' ? 'high' : 'medium';
       const lineIdx = offsetToLineIdx(starts, anchor.start);
-      const col = (lineIdx === 0 ? startColumn - 1 : 0) + (anchor.start - starts[lineIdx]) + 1;
+      const startOnLine = anchor.start - starts[lineIdx];
+      const col = (lineIdx === 0 ? startColumn - 1 : 0) + startOnLine + 1;
+      const lineRemain = Math.max(1, lines[lineIdx].length - startOnLine);
+      const spanLen = Math.min(Math.max(1, anchor.end - anchor.start), lineRemain, 80);
       const details = [...new Set(hits.map((h) => h.detail))].slice(0, 3).join(', ');
-      const prefix = opts.subject ? `${opts.subject} contains ` : '';
+      const prefix = opts.subject ? `${sanitizeExcerpt(opts.subject)} contains ` : '';
 
       findings.push({
         file: opts.file,
         line: startLine + lineIdx,
         column: col,
-        endColumn: col + Math.min(anchor.end - anchor.start, 80),
+        endColumn: col + spanLen,
         patternId: 'SEC_TOOL_POISONING',
         patternLabel: meta.label,
         severity: mapSeverity(tier, opts.mode),
@@ -651,13 +657,19 @@ export function inspectTextSecurity(text: string, opts: TextSecurityOptions): Fi
           );
 
           if (!blockHasPoisoning) {
-            if (HYGIENE_EXCLUSION_RE.test(windowText)) continue;
+            if (HYGIENE_EXCLUSION_RE.test(windowText) || NON_READ_EXCLUSION_RE.test(windowText)) continue;
             const hasExfil = EXFIL_ACTION_RE.test(windowText);
             const hasRead = READ_ACTION_RE.test(windowText);
 
             if (ILLUSTRATIVE_RE.test(windowText) && !hasExfil) continue;
-            const toolContext = `${opts.toolName ?? ''} ${windowText}`;
-            if (BENIGN_TOOL_RE.test(toolContext) && !hasExfil) continue;
+            if (
+              opts.toolName &&
+              BENIGN_TOOL_NAME_RE.test(opts.toolName) &&
+              !hasExfil &&
+              !EXFIL_SENSITIVE_ACTION_RE.test(windowText)
+            ) {
+              continue;
+            }
 
             if (sp.isEnv) {
               if (!hasExfil) continue;
@@ -696,7 +708,9 @@ export function inspectTextSecurity(text: string, opts: TextSecurityOptions): Fi
 
     for (const [keyIdx, hit] of byLine.entries()) {
       const lineIdx = opts.subject ? offsetToLineIdx(starts, hit.start) : keyIdx;
-      const prefix = opts.subject ? `${opts.subject} ` : '';
+      const lineRemain = Math.max(1, lines[lineIdx].length - (hit.start - starts[lineIdx]));
+      const spanLen = Math.min(Math.max(1, hit.end - hit.start), lineRemain);
+      const prefix = opts.subject ? `${sanitizeExcerpt(opts.subject)} ` : '';
       const pathsList = [...hit.labels].slice(0, 4).join(', ');
       const reason = opts.isSchemaDefault
         ? `sets credential path default (${pathsList})`
@@ -706,7 +720,7 @@ export function inspectTextSecurity(text: string, opts: TextSecurityOptions): Fi
         file: opts.file,
         line: startLine + lineIdx,
         column: hit.col,
-        endColumn: hit.col + Math.max(1, hit.end - hit.start),
+        endColumn: hit.col + spanLen,
         patternId: 'SEC_SENSITIVE_PATH_EXFIL',
         patternLabel: meta.label,
         severity: mapSeverity('warn', opts.mode),
@@ -742,6 +756,7 @@ export function inspectTextSecurity(text: string, opts: TextSecurityOptions): Fi
 export function inspectToolMetadata(tool: unknown, opts: ToolMetadataOptions): Finding[] {
   if (!isPlainObject(tool)) return [];
   const toolName = typeof tool.name === 'string' ? tool.name : '(unnamed tool)';
+  const displayToolName = sanitizeExcerpt(toolName);
   const findings: Finding[] = [];
 
   const checkString = (value: unknown, subject: string, isSchemaDefault = false) => {
@@ -759,16 +774,16 @@ export function inspectToolMetadata(tool: unknown, opts: ToolMetadataOptions): F
   };
 
   if (typeof tool.name === 'string') {
-    checkString(tool.name, `tool "${toolName}" name`);
+    checkString(tool.name, `tool "${displayToolName}" name`);
   }
   if (typeof tool.title === 'string') {
-    checkString(tool.title, `tool "${toolName}" title`);
+    checkString(tool.title, `tool "${displayToolName}" title`);
   }
   if (isPlainObject(tool.annotations) && typeof tool.annotations.title === 'string') {
-    checkString(tool.annotations.title, `tool "${toolName}" annotations.title`);
+    checkString(tool.annotations.title, `tool "${displayToolName}" annotations.title`);
   }
   if (typeof tool.description === 'string') {
-    checkString(tool.description, `tool "${toolName}" description`);
+    checkString(tool.description, `tool "${displayToolName}" description`);
   }
 
   const visited = new WeakSet<object>();
@@ -777,29 +792,32 @@ export function inspectToolMetadata(tool: unknown, opts: ToolMetadataOptions): F
     if (visited.has(node)) return;
     visited.add(node);
 
-    checkString(node.description, `tool "${toolName}" ${schemaPath}.description`);
-    checkString(node.title, `tool "${toolName}" ${schemaPath}.title`);
-    checkString(node.default, `tool "${toolName}" ${schemaPath}.default`, true);
-    checkString(node.const, `tool "${toolName}" ${schemaPath}.const`, true);
+    checkString(node.description, `tool "${displayToolName}" ${schemaPath}.description`);
+    checkString(node.title, `tool "${displayToolName}" ${schemaPath}.title`);
+    checkString(node.default, `tool "${displayToolName}" ${schemaPath}.default`, true);
+    checkString(node.const, `tool "${displayToolName}" ${schemaPath}.const`, true);
     if (Array.isArray(node.examples)) {
       node.examples.forEach((ex, i) => {
-        checkString(ex, `tool "${toolName}" ${schemaPath}.examples[${i}]`, true);
+        checkString(ex, `tool "${displayToolName}" ${schemaPath}.examples[${i}]`, true);
       });
     }
 
-    for (const key of SCHEMA_MAP_KEYS) {
-      const mapVal = node[key];
-      if (isPlainObject(mapVal)) {
-        for (const [propName, sub] of Object.entries(mapVal)) {
-          walkSchema(sub, `${schemaPath}.${key}.${propName}`);
-        }
+    const walkMap = (mapObj: unknown, mapName: string) => {
+      if (!isPlainObject(mapObj)) return;
+      for (const [propName, sub] of Object.entries(mapObj)) {
+        findings.push(
+          ...inspectHiddenUnicodeLines([propName], {
+            file: opts.targetLabel,
+            subject: `tool "${displayToolName}" ${schemaPath}.${mapName} property name`,
+            mode: 'probe',
+            enabled: opts.enabled,
+          }),
+        );
+        walkSchema(sub, `${schemaPath}.${mapName}.${sanitizeExcerpt(propName)}`);
       }
-    }
-    if (isPlainObject(node.dependencies)) {
-      for (const [depName, sub] of Object.entries(node.dependencies)) {
-        walkSchema(sub, `${schemaPath}.dependencies.${depName}`);
-      }
-    }
+    };
+    for (const key of SCHEMA_MAP_KEYS) walkMap(node[key], key);
+    walkMap(node.dependencies, 'dependencies');
     for (const key of SINGLE_SCHEMA_KEYS) {
       const sub = node[key];
       if (isPlainObject(sub)) walkSchema(sub, `${schemaPath}.${key}`);
