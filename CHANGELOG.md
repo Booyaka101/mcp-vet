@@ -4,6 +4,19 @@ All notable changes to `mcp-vet` are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0]
+
+### Added
+
+- Deterministic, zero-LLM security checks across `mcp-vet probe` (`tools/list`), `mcp-vet plugin` (`skills/<name>/SKILL.md` and bundled server code), and static `mcp-vet` scans (`TS`/`JS`/`Python` source lines and string tokens, plus `SKILL.md` files).
+- Shared analyzer module (`src/security.ts`) exporting `inspectTextSecurity`, `inspectToolMetadata`, `inspectHiddenUnicodeLines`, and `sanitizeExcerpt`, covering three rule IDs linked to the MCP `2026-07-28` Security Best Practices spec (`SECURITY_BEST_PRACTICES_URL`):
+  - `SEC_HIDDEN_UNICODE`: detects invisible Unicode Tag characters (`U+E0001`-`U+E007F`), explicit Bidi overrides (`U+202D`, `U+202E`), unbalanced Bidi controls, Bidi controls without RTL script, and balanced Bidi formatting alongside genuine RTL text, including hidden Bidi controls inside tool names and schema property keys.
+  - `SEC_TOOL_POISONING`: detects prompt-injection markers (`<IMPORTANT>`, `<system>`, `"ignore previous instructions"`), user-concealment directives, and imperative cross-tool redirection / shadowing patterns in tool metadata, skills, and string literals.
+  - `SEC_SENSITIVE_PATH_EXFIL`: detects references to sensitive credential paths (`~/.ssh`, `id_rsa`, `.aws/credentials`, `.env`, `.npmrc`, `.netrc`, Keychain) inside exfiltration-framed instructions or schema defaults/constants/examples, with guards for legitimate security/SSH tooling and clean `.env.example` / `*.pub` documentation.
+- `--no-security` CLI flag on `mcp-vet`, `mcp-vet probe`, and `mcp-vet plugin`, plus `"security": false` config support in `.mcpvetrc.json` (`schema/mcpvetrc.schema.json`) for strict protocol-only output.
+- `--only`, `--disable`, and inline suppression support for `SEC_*` rules, SARIF rule registration (`SECURITY_RULES`), command-specific severity mapping (`ERROR`/`WARN` in `probe`, `BREAKING`/`DEPRECATED` in `plugin` and static scans), `SECURITY_BEST_PRACTICES_URL` footer links when security findings appear, and separate security summary counts in terminal output.
+- Security unit, fixture, stdio/Streamable-HTTP probe, plugin, and scanner tests in `test/security.test.mjs`, `test/probe.test.mjs`, `test/plugin.test.mjs`, `test/scan.test.mjs`, `test/probe-fixtures/server-poisoned.mjs`, and `test/probe-fixtures/server-http.mjs`.
+
 ## [0.15.2]
 
 ### Fixed
