@@ -55,6 +55,11 @@
       "description": "TS_SDK_V1_* group gate. 'auto' reads the declared @modelcontextprotocol packages; 'v1' suppresses the group; 'v2' forces it on; 'off' is --no-ts-sdk.",
       "enum": ["auto", "v1", "v2", "off"],
       "default": "auto"
+    },
+    "security": {
+      "type": "boolean",
+      "description": "Enable SEC_* prompt-injection, tool-poisoning, and hidden-Unicode checks (false mirrors --no-security).",
+      "default": true
     }
   },
   "$defs": {
@@ -111,7 +116,10 @@
         "TS_SDK_V1_JSONRPC_RESPONSE",
         "TS_SDK_V1_COMPLETABLE_NESTING",
         "TS_SDK_V1_FINISH_AUTH",
-        "TS_SDK_V1_ISOMORPHIC_HEADERS"
+        "TS_SDK_V1_ISOMORPHIC_HEADERS",
+        "SEC_HIDDEN_UNICODE",
+        "SEC_TOOL_POISONING",
+        "SEC_SENSITIVE_PATH_EXFIL"
       ]
     },
     "patternId": {

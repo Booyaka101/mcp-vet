@@ -7,17 +7,26 @@ import {
   ALL_PATTERN_IDS,
   ALL_PY_SDK_RULE_IDS,
   ALL_TS_SDK_RULE_IDS,
+  ALL_SECURITY_RULE_IDS,
   RuntimeRuleId,
   PluginRuleId,
   PySdkRuleId,
 } from './types';
-import { RULES, RUNTIME_RULES, PLUGIN_RULES, PY_SDK_RULES, TS_SDK_RULES } from './rules';
+import {
+  RULES,
+  RUNTIME_RULES,
+  PLUGIN_RULES,
+  PY_SDK_RULES,
+  TS_SDK_RULES,
+  SECURITY_RULES,
+} from './rules';
 import { ScanResult } from './scanner';
 import type { ProbeResult } from './probe';
 import type { PluginVetResult } from './inputs/plugin';
 import {
   SPEC_URL,
   SPEC_DATE,
+  SECURITY_BEST_PRACTICES_URL,
   MANUAL_REVIEW,
   getVersion,
   PY_SDK_MIGRATION_URL,
@@ -70,6 +79,7 @@ const SDK_GROUPS: {
 ];
 
 const isSdkFinding = (f: Finding): boolean => SDK_GROUPS.some((g) => f.patternId in g.registry);
+const isSecurityFinding = (f: Finding): boolean => f.patternId in SECURITY_RULES;
 
 /**
  * "22 spec rules, 0 breaking; 12 Python SDK rules, 2 advisory" — one clause per
@@ -78,12 +88,22 @@ const isSdkFinding = (f: Finding): boolean => SDK_GROUPS.some((g) => f.patternId
  */
 function sdkSummaryLine(result: ScanResult): string {
   const { findings } = result;
-  const breaking = findings.filter((f) => !isSdkFinding(f) && f.severity === 'BREAKING').length;
+  const breaking = findings.filter(
+    (f) => !isSdkFinding(f) && !isSecurityFinding(f) && f.severity === 'BREAKING',
+  ).length;
   const clauses = [`${ALL_PATTERN_IDS.length} spec rules, ${breaking} breaking`];
   for (const g of SDK_GROUPS) {
     if (!g.ran(result)) continue;
     const advisory = findings.filter((f) => f.patternId in g.registry).length;
     clauses.push(`${g.count} ${g.language} SDK rules, ${advisory} advisory`);
+  }
+  const secFindings = findings.filter(isSecurityFinding);
+  if (secFindings.length > 0) {
+    const secBreaking = secFindings.filter((f) => f.severity === 'BREAKING').length;
+    const secAdvisory = secFindings.length - secBreaking;
+    clauses.push(
+      `${ALL_SECURITY_RULE_IDS.length} security rules, ${secBreaking} breaking, ${secAdvisory} advisory`,
+    );
   }
   return clauses.join('; ');
 }
@@ -189,7 +209,10 @@ export function reportTerminal(result: ScanResult, opts: TerminalOptions = {}): 
     result.suppressedCount > 0 ? c.gray(` (${result.suppressedCount} suppressed)`) : '';
   console.log((breaking > 0 ? c.red.bold(summary) : c.yellow.bold(summary)) + suppressed);
   printSdkStatus(result, c);
-  console.log(c.gray(`See ${SPEC_URL}`));
+  const see = findings.some(isSecurityFinding)
+    ? `See ${SPEC_URL} and ${SECURITY_BEST_PRACTICES_URL}`
+    : `See ${SPEC_URL}`;
+  console.log(c.gray(see));
   printManualReview(c);
 }
 
@@ -351,6 +374,7 @@ export function renderSarif(result: Pick<ScanResult, 'findings'>): string {
   pushFiredRules(PLUGIN_RULES);
   pushFiredRules(PY_SDK_RULES);
   pushFiredRules(TS_SDK_RULES);
+  pushFiredRules(SECURITY_RULES);
 
   const results = result.findings.map((f) => {
     // Prefer a cwd-relative posix uri; if the file lives outside cwd (relative
@@ -450,7 +474,10 @@ export function reportProbeTerminal(result: ProbeResult, opts: TerminalOptions =
   const warns = findings.length - errors;
   const summary = `${findings.length} violation(s): ${errors} ERROR, ${warns} WARN`;
   console.log(errors > 0 ? c.red.bold(summary) : c.yellow.bold(summary));
-  console.log(c.gray(`See ${SPEC_URL}`));
+  const see = findings.some(isSecurityFinding)
+    ? `See ${SPEC_URL} and ${SECURITY_BEST_PRACTICES_URL}`
+    : `See ${SPEC_URL}`;
+  console.log(c.gray(see));
 }
 
 /** (g) Terminal report for `mcp-vet plugin` — Agent Plugins 1.0 package findings. */
@@ -512,7 +539,8 @@ export function reportPluginTerminal(result: PluginVetResult, opts: TerminalOpti
   const summary = `${findings.length} finding(s): ${parts.join(', ')}`;
   const failing = findings.some((f) => f.severity === 'FATAL' || f.severity === 'BREAKING');
   console.log(failing ? c.red.bold(summary) : c.yellow.bold(summary));
-  console.log(c.gray(`See https://agent-plugins.org/specification and ${SPEC_URL}`));
+  const secUrl = findings.some(isSecurityFinding) ? `, ${SECURITY_BEST_PRACTICES_URL}` : '';
+  console.log(c.gray(`See https://agent-plugins.org/specification and ${SPEC_URL}${secUrl}`));
 }
 
 function toPosix(p: string): string {

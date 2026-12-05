@@ -29,6 +29,7 @@ import { Finding, RuntimeRuleId, SpecVersion } from './types';
 import { RUNTIME_RULES } from './rules';
 import { getVersion } from './constants';
 import { analyzeSchemaDialect, DialectIssue } from './schema-dialect';
+import { inspectToolMetadata } from './security';
 
 /** Operational failure — the server could not be probed at all. */
 export class ProbeError extends Error {}
@@ -51,6 +52,11 @@ export interface ProbeOptions {
    * meaningful together with specVersion '2026-07-28'.
    */
   specChecks?: boolean;
+  /**
+   * Run the deterministic SEC_* security checks on tool metadata returned by
+   * `tools/list` regardless of spec revision (default true; pass false for `--no-security`).
+   */
+  security?: boolean;
 }
 
 export interface ProbeResult {
@@ -1219,6 +1225,9 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
     for (const field of ['inputSchema', 'outputSchema'] as const) {
       const issue = analyzeSchemaDialect(tool[field]);
       if (issue) findings.push(dialectFinding(label, name, field, issue));
+    }
+    if (opts.security !== false) {
+      findings.push(...inspectToolMetadata(tool, { targetLabel: label }));
     }
   }
 

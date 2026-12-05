@@ -6,6 +6,7 @@ import {
   PluginRuleId,
   PySdkRuleId,
   TsSdkRuleId,
+  SecurityRuleId,
   ViolationId,
   Severity,
   Confidence,
@@ -15,6 +16,7 @@ import {
   SEP_2106_URL,
   CHANGELOG_URL,
   DEPRECATED_REGISTRY_URL,
+  SECURITY_BEST_PRACTICES_URL,
   SEP_2468_URL,
   SEP_837_URL,
   SEP_2352_URL,
@@ -1282,6 +1284,56 @@ export const TS_SDK_RULES: Record<TsSdkRuleId, TsSdkRuleMeta> = {
       '"dependencies": { "zod": "^4.2.0" }   // was: "^3.25 || ^4.0"',
     ].join('\n'),
     docUrl: TS_SDK_MIGRATION_URL,
+  },
+};
+
+export interface SecurityRuleMeta {
+  id: SecurityRuleId;
+  label: string;
+  severity: Severity;
+  explanation: string;
+  after: string;
+  docUrl: string;
+}
+
+/**
+ * Security checks for tool metadata, SKILL.md instructions, and source strings
+ * (added in 0.16.0 — 100% deterministic, zero LLM calls).
+ *
+ * Default severities here reflect the static/plugin error vs warning split
+ * (BREAKING / DEPRECATED); `mcp-vet probe` maps them onto ERROR / WARN so each
+ * command's reporters and `--fail-on` gates stay consistent.
+ */
+export const SECURITY_RULES: Record<SecurityRuleId, SecurityRuleMeta> = {
+  SEC_HIDDEN_UNICODE: {
+    id: 'SEC_HIDDEN_UNICODE',
+    label: 'hidden Bidi or invisible Unicode Tag characters',
+    severity: 'BREAKING',
+    explanation:
+      'Contains Bidi override/isolate controls (U+202A-U+202E, U+2066-U+2069) or invisible Unicode Tag characters (U+E0001-U+E007F) commonly used to conceal prompt injections or spoof displayed text.',
+    after:
+      'Strip invisible Unicode Tag characters (U+E0001-U+E007F) and Bidi control characters from tool metadata and SKILL.md instructions; keep all directives visible plain UTF-8.',
+    docUrl: SECURITY_BEST_PRACTICES_URL,
+  },
+  SEC_TOOL_POISONING: {
+    id: 'SEC_TOOL_POISONING',
+    label: 'prompt-injection or cross-tool poisoning directive',
+    severity: 'BREAKING',
+    explanation:
+      'Contains prompt-override tags (`<IMPORTANT>`, `<system>`), instruction-override phrases ("ignore previous instructions"), user-concealment directives, or imperative cross-tool redirection instructing the model to pass outputs into another tool.',
+    after:
+      'Describe only what the tool or skill does, its inputs, and its outputs; remove hidden override tags, user-concealment directives, and cross-tool redirections.',
+    docUrl: SECURITY_BEST_PRACTICES_URL,
+  },
+  SEC_SENSITIVE_PATH_EXFIL: {
+    id: 'SEC_SENSITIVE_PATH_EXFIL',
+    label: 'sensitive credential path access in instructions or schema defaults',
+    severity: 'DEPRECATED',
+    explanation:
+      'Prompts reads of sensitive credential locations (~/.ssh, id_rsa, .aws/credentials, .env, .npmrc, .netrc, Keychain) with imperative exfiltration framing or sets them as schema defaults.',
+    after:
+      'Remove hardcoded credential paths and exfiltration prompts from tool descriptions, schema defaults, and SKILL.md; accept explicit user-supplied inputs instead.',
+    docUrl: SECURITY_BEST_PRACTICES_URL,
   },
 };
 

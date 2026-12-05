@@ -20,6 +20,7 @@ import { Finding, PluginRuleId, ALL_PATTERN_IDS } from '../types';
 import { PLUGIN_RULES } from '../rules';
 import { scan, PythonMode } from '../scanner';
 import { IgnoreMatcher } from '../ignore';
+import { inspectTextSecurity } from '../security';
 
 export class PluginVetError extends Error {}
 
@@ -30,6 +31,8 @@ export interface PluginVetOptions {
   pythonFallback?: boolean;
   /** 0 = no limit */
   maxFileSizeKb?: number;
+  /** Run SEC_* checks on valid SKILL.md files and bundled server source (default true). */
+  security?: boolean;
 }
 
 export interface PluginServerInfo {
@@ -455,6 +458,8 @@ export function vetPlugin(dir: string, opts: PluginVetOptions = {}): PluginVetRe
     /* no MCP servers — fine */
   }
 
+  const securityEnabled = opts.security ?? true;
+  const maxSkillBytes = (opts.maxFileSizeKb ?? 1536) * 1024;
   const bundledSources = new Map<string, string[]>(); // abs path -> server names
   if (mcpRaw !== null) {
     const mcpLines = mcpRaw.split(/\r?\n/);
@@ -718,6 +723,29 @@ export function vetPlugin(dir: string, opts: PluginVetOptions = {}): PluginVetRe
         } else if (e.isFile() && e.name === 'SKILL.md') {
           if (depth === 1) {
             skillCount++;
+            if (securityEnabled) {
+              const rel = path.relative(root, full).split(path.sep).join('/');
+              try {
+                const size = maxSkillBytes > 0 ? fs.statSync(full).size : 0;
+                if (maxSkillBytes > 0 && size > maxSkillBytes) {
+                  notes.push(`skipped large skill file ${rel} (exceeds the file-size limit)`);
+                } else {
+                  const raw = fs.readFileSync(full, 'utf8');
+                  const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+                  // Deliberately skip inline `mcp-vet-disable-*` processing here so
+                  // an untrusted third-party plugin SKILL.md cannot silence its own audit.
+                  findings.push(
+                    ...inspectTextSecurity(text, {
+                      file: rel,
+                      absPath: full,
+                      mode: 'plugin',
+                    }),
+                  );
+                }
+              } catch {
+                /* unreadable SKILL.md */
+              }
+            }
           } else {
             const rel = path.relative(root, full).split(path.sep).join('/');
             push(
@@ -746,6 +774,7 @@ export function vetPlugin(dir: string, opts: PluginVetOptions = {}): PluginVetRe
       maxFileSizeKb: opts.maxFileSizeKb ?? 1536,
       pythonFallback: opts.pythonFallback ?? true,
       minConfidence: 'low',
+      security: securityEnabled,
     });
     pythonMode = result.pythonMode;
     sourceFilesScanned = result.filesScanned;

@@ -27,14 +27,15 @@ export interface DialectIssue {
 const OLD_DRAFT_RE = /^https?:\/\/json-schema\.org\/draft-0([467])\/schema#?$/;
 const DRAFT_2019_RE = /^https?:\/\/json-schema\.org\/draft\/2019-09\/schema#?$/;
 
-type Obj = Record<string, unknown>;
+export type SchemaObj = Record<string, unknown>;
 
-function isObj(v: unknown): v is Obj {
+/** True when `v` is a non-null, non-array plain object. */
+export function isPlainObject(v: unknown): v is SchemaObj {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
 /** Keywords whose value is a single subschema. */
-const SINGLE_SCHEMA_KEYS = [
+export const SINGLE_SCHEMA_KEYS = [
   'additionalProperties',
   'additionalItems',
   'contains',
@@ -46,22 +47,28 @@ const SINGLE_SCHEMA_KEYS = [
   'unevaluatedProperties',
   'unevaluatedItems',
   'contentSchema',
-];
+] as const;
 
 /** Keywords whose value is an array of subschemas. */
-const SCHEMA_ARRAY_KEYS = ['allOf', 'anyOf', 'oneOf', 'prefixItems'];
+export const SCHEMA_ARRAY_KEYS = ['allOf', 'anyOf', 'oneOf', 'prefixItems'] as const;
 
 /** Keywords whose value is a map of name → subschema. */
-const SCHEMA_MAP_KEYS = ['properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas'];
+export const SCHEMA_MAP_KEYS = [
+  'properties',
+  'patternProperties',
+  '$defs',
+  'definitions',
+  'dependentSchemas',
+] as const;
 
 function walk(node: unknown, found: Set<string>): void {
-  if (!isObj(node)) return;
+  if (!isPlainObject(node)) return;
 
   // --- pre-2020-12 signals at this schema level ---
-  if (isObj(node.definitions)) {
+  if (isPlainObject(node.definitions)) {
     found.add('definitions (2020-12 uses $defs)');
   }
-  if (isObj(node.dependencies)) {
+  if (isPlainObject(node.dependencies)) {
     // Both the schema form and the string-array form were split into
     // dependentSchemas / dependentRequired in 2019-09.
     found.add('dependencies (2020-12 uses dependentSchemas/dependentRequired)');
@@ -84,13 +91,13 @@ function walk(node: unknown, found: Set<string>): void {
   // --- recurse into schema positions only ---
   for (const key of SCHEMA_MAP_KEYS) {
     const v = node[key];
-    if (isObj(v)) for (const sub of Object.values(v)) walk(sub, found);
+    if (isPlainObject(v)) for (const sub of Object.values(v)) walk(sub, found);
   }
   for (const key of SINGLE_SCHEMA_KEYS) {
     const v = node[key];
-    if (isObj(v)) walk(v, found);
+    if (isPlainObject(v)) walk(v, found);
   }
-  if (isObj(node.items)) walk(node.items, found);
+  if (isPlainObject(node.items)) walk(node.items, found);
   for (const key of SCHEMA_ARRAY_KEYS) {
     const v = node[key];
     if (Array.isArray(v)) for (const sub of v) walk(sub, found);
@@ -102,7 +109,7 @@ function walk(node: unknown, found: Set<string>): void {
  * or null when the schema is (or plausibly is) JSON Schema 2020-12.
  */
 export function analyzeSchemaDialect(schema: unknown): DialectIssue | null {
-  if (!isObj(schema)) return null;
+  if (!isPlainObject(schema)) return null;
 
   const declared = schema.$schema;
   if (typeof declared === 'string') {

@@ -35,8 +35,14 @@ export type { FixResult } from './autofix';
 
 export { renderJson, renderMarkdown, renderSarif, toPublicFinding } from './reporters';
 
-export { RULES, RUNTIME_RULES, PLUGIN_RULES, PY_SDK_RULES, TS_SDK_RULES } from './rules';
-export type { RuntimeRuleMeta, PluginRuleMeta, PySdkRuleMeta, TsSdkRuleMeta } from './rules';
+export { RULES, RUNTIME_RULES, PLUGIN_RULES, PY_SDK_RULES, TS_SDK_RULES, SECURITY_RULES } from './rules';
+export type {
+  RuntimeRuleMeta,
+  PluginRuleMeta,
+  PySdkRuleMeta,
+  TsSdkRuleMeta,
+  SecurityRuleMeta,
+} from './rules';
 
 export {
   detectMcpSdk,
@@ -58,6 +64,7 @@ export {
   SPEC_DATE,
   CHANGELOG_URL,
   DEPRECATED_REGISTRY_URL,
+  SECURITY_BEST_PRACTICES_URL,
   SEP_2106_URL,
   JSON_SCHEMA_2020_12,
   AGENT_PLUGINS_SPEC_URL,
@@ -79,6 +86,13 @@ export { probeServer, ProbeError, targetLabel } from './probe';
 export type { ProbeTarget, ProbeOptions, ProbeResult } from './probe';
 export { analyzeSchemaDialect } from './schema-dialect';
 export type { DialectIssue } from './schema-dialect';
+export {
+  inspectTextSecurity,
+  inspectToolMetadata,
+  inspectHiddenUnicodeLines,
+  sanitizeExcerpt,
+} from './security';
+export type { TextSecurityOptions, ToolMetadataOptions, SecuritySeverityMode } from './security';
 
 export {
   ALL_PATTERN_IDS,
@@ -86,6 +100,7 @@ export {
   ALL_PLUGIN_RULE_IDS,
   ALL_PY_SDK_RULE_IDS,
   ALL_TS_SDK_RULE_IDS,
+  ALL_SECURITY_RULE_IDS,
   SPEC_VERSIONS,
 } from './types';
 export type {
@@ -95,6 +110,7 @@ export type {
   PluginRuleId,
   PySdkRuleId,
   TsSdkRuleId,
+  SecurityRuleId,
   ViolationId,
   SpecVersion,
   Severity,
