@@ -33,15 +33,16 @@ export type {
 export { applyFixes, isFixable } from './autofix';
 export type { FixResult } from './autofix';
 
-export { renderJson, renderMarkdown, renderSarif, toPublicFinding } from './reporters';
+export { renderJson, renderMarkdown, renderSarif, toPublicFinding, reportAuditTerminal } from './reporters';
 
-export { RULES, RUNTIME_RULES, PLUGIN_RULES, PY_SDK_RULES, TS_SDK_RULES, SECURITY_RULES } from './rules';
+export { RULES, RUNTIME_RULES, PLUGIN_RULES, PY_SDK_RULES, TS_SDK_RULES, SECURITY_RULES, AUDIT_RULES } from './rules';
 export type {
   RuntimeRuleMeta,
   PluginRuleMeta,
   PySdkRuleMeta,
   TsSdkRuleMeta,
   SecurityRuleMeta,
+  AuditRuleMeta,
 } from './rules';
 
 export {
@@ -90,9 +91,58 @@ export {
   inspectTextSecurity,
   inspectToolMetadata,
   inspectHiddenUnicodeLines,
+  inspectCrossServerShadowing,
+  detectConfigSecretLiteral,
+  detectUrlSecretLiterals,
+  detectArgsSecretLiterals,
+  redactSecretsInText,
   sanitizeExcerpt,
 } from './security';
-export type { TextSecurityOptions, ToolMetadataOptions, SecuritySeverityMode } from './security';
+export type {
+  TextSecurityOptions,
+  ToolMetadataOptions,
+  SecuritySeverityMode,
+  ServerToolInventory,
+  SecretLiteralDetection,
+  UrlSecretLiteralDetection,
+  ArgSecretLiteralDetection,
+} from './security';
+
+export {
+  auditClients,
+  discoverClientConfigCandidates,
+  ClientAuditError,
+} from './client-audit';
+export type {
+  ClientAuditOptions,
+  ClientAuditResult,
+  DiscoveredConfig,
+  ConfiguredServer,
+  ProbedServerSummary,
+} from './client-audit';
+
+export {
+  DEFAULT_PIN_FILE,
+  PIN_MUTABLE_FIELDS,
+  canonicalJson,
+  extractCanonicalTool,
+  hashToolDefinition,
+  loadPinFile,
+  savePinFile,
+  verifyToolPins,
+  PinFileError,
+} from './pinning';
+export type {
+  PinMutableField,
+  CanonicalToolPayload,
+  PinnedToolEntry,
+  PinnedServerEntry,
+  PinLockfile,
+  ToolHashSummary,
+  LiveServerTools,
+} from './pinning';
+
+export { remoteUrlIssue, isLoopbackHost } from './config-utils';
 
 export {
   ALL_PATTERN_IDS,
@@ -101,6 +151,7 @@ export {
   ALL_PY_SDK_RULE_IDS,
   ALL_TS_SDK_RULE_IDS,
   ALL_SECURITY_RULE_IDS,
+  ALL_AUDIT_RULE_IDS,
   SPEC_VERSIONS,
 } from './types';
 export type {
@@ -111,6 +162,7 @@ export type {
   PySdkRuleId,
   TsSdkRuleId,
   SecurityRuleId,
+  AuditRuleId,
   ViolationId,
   SpecVersion,
   Severity,

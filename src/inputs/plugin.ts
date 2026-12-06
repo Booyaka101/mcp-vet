@@ -21,6 +21,13 @@ import { PLUGIN_RULES } from '../rules';
 import { scan, PythonMode } from '../scanner';
 import { IgnoreMatcher } from '../ignore';
 import { inspectTextSecurity } from '../security';
+import {
+  SchemaError,
+  snippet,
+  locateKey,
+  pathSegments,
+  remoteUrlIssue,
+} from '../config-utils';
 
 export class PluginVetError extends Error {}
 
@@ -95,15 +102,6 @@ function mcpSchema(): any {
 // JSON Schema evaluator covering the keyword subset the two vendored schemas
 // use. Driven by the schema files, so vendoring an updated schema needs no code
 // change; a schema using keywords beyond this subset would need one.
-
-interface SchemaError {
-  /** dotted instance path relative to the validated value, '' for the root */
-  path: string;
-  keyword: string;
-  message: string;
-  /** for additionalProperties errors: the path of the object that rejected the key */
-  parent?: string;
-}
 
 function typeOf(v: unknown): string {
   if (v === null) return 'null';
@@ -215,49 +213,6 @@ function validateSchema(
   }
 }
 
-function snippet(lines: string[], line: number): string {
-  const idx = line - 1;
-  const out: string[] = [];
-  if (lines[idx] !== undefined) out.push(`${line}: ${lines[idx].trim()}`);
-  if (lines[idx + 1] !== undefined) out.push(`${line + 1}: ${lines[idx + 1].trim()}`);
-  return out.join('\n');
-}
-
-/**
- * Best-effort line/column of a key in raw JSON text, walking key segments in
- * document order (`["mcpServers", "legacy", "url"]`). Array indices in
- * validator paths are stripped before lookup. Falls back to line 1.
- */
-function locateKey(raw: string, segments: string[]): { line: number; col?: number } {
-  let idx = 0;
-  let found = -1;
-  for (const seg of segments) {
-    const esc = seg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp(`"${esc}"\\s*:`, 'g');
-    re.lastIndex = idx;
-    const m = re.exec(raw);
-    if (!m) return found >= 0 ? posOf(raw, found) : { line: 1 };
-    found = m.index;
-    idx = m.index + m[0].length;
-  }
-  return found >= 0 ? posOf(raw, found) : { line: 1 };
-}
-
-function posOf(raw: string, index: number): { line: number; col: number } {
-  const upto = raw.slice(0, index);
-  const line = upto.split('\n').length;
-  const nl = upto.lastIndexOf('\n');
-  return { line, col: index - nl };
-}
-
-/** Splits a validator path into locator segments, dropping array indices. */
-function pathSegments(p: string): string[] {
-  return p
-    .split('.')
-    .map((s) => s.replace(/\[\d+\]$/, ''))
-    .filter(Boolean);
-}
-
 /**
  * Which 1.0.0 section a FATAL manifest schema error violates: §5.3 covers a
  * required field that is "missing, has the wrong type, is empty, or otherwise
@@ -274,36 +229,6 @@ function manifestSection(e: SchemaError): string {
 }
 
 const CWD_RE = /^(?:\.\/|\$\{PLUGIN_ROOT\}(?:\/|$)|\$\{PLUGIN_DATA\}(?:\/|$))/;
-
-function isLoopbackHost(hostname: string): boolean {
-  if (hostname === 'localhost') return true; // exactly localhost — subdomains are NOT loopback
-  if (hostname === '[::1]' || hostname === '::1') return true;
-  const m = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
-  return m !== null && m.slice(1).every((o) => Number(o) <= 255);
-}
-
-/** Spec URL rules for streamable-http / sse endpoints; null when compliant. */
-function remoteUrlIssue(raw: string): string | null {
-  let u: URL;
-  try {
-    u = new URL(raw);
-  } catch {
-    return `"${raw}" is not an absolute URL`;
-  }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
-    return `scheme "${u.protocol.replace(/:$/, '')}" is not HTTP or HTTPS`;
-  }
-  if (u.username || u.password) {
-    return 'the URL carries user information (user:pass@), which the spec forbids';
-  }
-  if (raw.includes('#')) {
-    return 'the URL carries a fragment (#...), which the spec forbids';
-  }
-  if (u.protocol === 'http:' && !isLoopbackHost(u.hostname)) {
-    return `non-loopback host "${u.hostname}" over plain HTTP — non-loopback endpoints MUST use HTTPS (loopback means localhost, 127.0.0.0/8 or [::1], not just the literal "localhost")`;
-  }
-  return null;
-}
 
 /** True when a resolved path stays inside root (or is root itself). */
 function staysInside(root: string, resolved: string): boolean {

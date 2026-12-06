@@ -1,6 +1,13 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { PatternId, PySdkRuleId, TsSdkRuleId, SecurityRuleId, Confidence } from './types';
+import {
+  PatternId,
+  PySdkRuleId,
+  TsSdkRuleId,
+  SecurityRuleId,
+  AuditRuleId,
+  Confidence,
+} from './types';
 
 export type FailOn = 'breaking' | 'any' | 'none';
 
@@ -9,7 +16,7 @@ export type SdkGroupConfig = 'auto' | 'v1' | 'v2' | 'off';
 export type PySdkConfig = SdkGroupConfig;
 
 /** Any rule id accepted by `only` / `disable`. */
-export type ConfigRuleId = PatternId | PySdkRuleId | TsSdkRuleId | SecurityRuleId;
+export type ConfigRuleId = PatternId | PySdkRuleId | TsSdkRuleId | SecurityRuleId | AuditRuleId;
 
 export interface Config {
   ignore?: string[];

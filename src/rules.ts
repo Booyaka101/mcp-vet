@@ -7,6 +7,7 @@ import {
   PySdkRuleId,
   TsSdkRuleId,
   SecurityRuleId,
+  AuditRuleId,
   ViolationId,
   Severity,
   Confidence,
@@ -1333,6 +1334,62 @@ export const SECURITY_RULES: Record<SecurityRuleId, SecurityRuleMeta> = {
       'Prompts reads of sensitive credential locations (~/.ssh, id_rsa, .aws/credentials, .env, .npmrc, .netrc, Keychain) with imperative exfiltration framing or sets them as schema defaults.',
     after:
       'Remove hardcoded credential paths and exfiltration prompts from tool descriptions, schema defaults, and SKILL.md; accept explicit user-supplied inputs instead.',
+    docUrl: SECURITY_BEST_PRACTICES_URL,
+  },
+};
+
+export interface AuditRuleMeta {
+  id: AuditRuleId;
+  label: string;
+  severity: Severity;
+  explanation: string;
+  after: string;
+  docUrl: string;
+}
+
+/**
+ * AI-client MCP configuration audit, cross-server shadowing, and SHA-256 tool
+ * pinning rules (`mcp-vet audit`, added in 0.17.0).
+ */
+export const AUDIT_RULES: Record<AuditRuleId, AuditRuleMeta> = {
+  SEC_CLIENT_INSECURE_URL: {
+    id: 'SEC_CLIENT_INSECURE_URL',
+    label: 'insecure remote MCP server URL in client config',
+    severity: 'ERROR',
+    explanation:
+      'Remote MCP server endpoints in client configs MUST use HTTPS on non-loopback hosts and MUST NOT embed userinfo credentials or URL fragments.',
+    after:
+      '"url": "https://example.com/mcp"  // http:// only for localhost / 127.0.0.0/8 / [::1]; pass auth via headers referencing env vars',
+    docUrl: SECURITY_BEST_PRACTICES_URL,
+  },
+  SEC_CLIENT_SECRET_LITERAL: {
+    id: 'SEC_CLIENT_SECRET_LITERAL',
+    label: 'plaintext secret or token literal in client MCP config',
+    severity: 'WARN',
+    explanation:
+      'Client MCP configuration embeds a literal secret/token value inside env or headers instead of an environment variable or secret-input reference.',
+    after:
+      'Replace hardcoded credentials with an environment reference such as "${env:MY_API_TOKEN}" or "${input:api_token}" and store the secret outside tracked/shared config files.',
+    docUrl: SECURITY_BEST_PRACTICES_URL,
+  },
+  SEC_CROSS_SERVER_SHADOWING: {
+    id: 'SEC_CROSS_SERVER_SHADOWING',
+    label: 'cross-server tool shadowing or tool-name collision',
+    severity: 'ERROR',
+    explanation:
+      'A configured MCP server collides on a tool name with another server or embeds cross-server tool references/override directives that can hijack or poison another server\'s tools.',
+    after:
+      'Remove untrusted servers whose tools shadow or redirect other servers, namespace colliding tool names, and pin verified tool definitions with `mcp-vet audit --probe --pin`.',
+    docUrl: SECURITY_BEST_PRACTICES_URL,
+  },
+  SEC_TOOL_PIN_MISMATCH: {
+    id: 'SEC_TOOL_PIN_MISMATCH',
+    label: 'live MCP tool definition drifted from SHA-256 pin lockfile',
+    severity: 'ERROR',
+    explanation:
+      'Live tools/list metadata no longer matches the SHA-256 canonical tool hashes recorded in the pin lockfile, indicating an unreviewed update or tool-poisoning rug pull.',
+    after:
+      'Inspect the changed, added, or removed tool definitions before trusting the server; if the change is intentional, re-pin with `mcp-vet audit --probe --pin .mcp-vet-pins.json`.',
     docUrl: SECURITY_BEST_PRACTICES_URL,
   },
 };

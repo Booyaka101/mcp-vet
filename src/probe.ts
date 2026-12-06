@@ -38,8 +38,8 @@ class TimeoutError extends Error {}
 class ConnectionClosedError extends Error {}
 
 export type ProbeTarget =
-  | { kind: 'stdio'; command: string; args: string[] }
-  | { kind: 'http'; url: string };
+  | { kind: 'stdio'; command: string; args: string[]; env?: Record<string, string>; cwd?: string }
+  | { kind: 'http'; url: string; headers?: Record<string, string> };
 
 export interface ProbeOptions {
   specVersion: SpecVersion;
@@ -67,6 +67,8 @@ export interface ProbeResult {
   findings: Finding[];
   /** number of tools returned by tools/list */
   toolCount: number;
+  /** raw tool definitions returned by tools/list (used by `mcp-vet audit`) */
+  tools: unknown[];
   /** stateless first-request verdict; null = not probed (spec 2025-11-25) */
   statelessOk: boolean | null;
   /** classic initialize-handshake verdict; null = not attempted */
@@ -134,9 +136,20 @@ function resolveSpawn(command: string): { command: string; shell: boolean } {
   return { command, shell: false };
 }
 
-function openStdio(rawCommand: string, args: string[]): Connection {
+function openStdio(
+  rawCommand: string,
+  args: string[],
+  envOverlay?: Record<string, string>,
+  cwd?: string,
+): Connection {
   const { command, shell } = resolveSpawn(rawCommand);
-  const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, shell });
+  const child = spawn(command, args, {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    shell,
+    ...(cwd ? { cwd } : {}),
+    ...(envOverlay ? { env: { ...process.env, ...envOverlay } } : {}),
+  });
   let nextId = 1;
   let buf = '';
   let closed = false;
@@ -258,7 +271,11 @@ function parseSse(body: string, id: number): JsonRpcResponse | null {
   return null;
 }
 
-function openHttp(url: string, specVersion: SpecVersion): Connection {
+function openHttp(
+  url: string,
+  specVersion: SpecVersion,
+  baseHeaders?: Record<string, string>,
+): Connection {
   let nextId = 1;
   let sessionId: string | undefined;
   const serverListeners = new Set<(msg: any) => void>();
@@ -277,10 +294,10 @@ function openHttp(url: string, specVersion: SpecVersion): Connection {
     timeoutMs: number,
     extraHeaders?: Record<string, string>,
   ): Promise<Response> => {
-    const headers: Record<string, string> = {
-      'content-type': 'application/json',
-      accept: 'application/json, text/event-stream',
-    };
+    const headers: Record<string, string> = {};
+    if (baseHeaders) for (const [k, v] of Object.entries(baseHeaders)) headers[k.toLowerCase()] = v;
+    headers['content-type'] = 'application/json';
+    headers.accept = 'application/json, text/event-stream';
     if (sessionId) headers['mcp-session-id'] = sessionId;
     // 2026-07-28 Streamable HTTP requires an Mcp-Method routing header that
     // mirrors the JSON-RPC body.
@@ -374,8 +391,8 @@ function openHttp(url: string, specVersion: SpecVersion): Connection {
 
 function openConnection(target: ProbeTarget, specVersion: SpecVersion): Connection {
   return target.kind === 'http'
-    ? openHttp(target.url, specVersion)
-    : openStdio(target.command, target.args);
+    ? openHttp(target.url, specVersion, target.headers)
+    : openStdio(target.command, target.args, target.env, target.cwd);
 }
 
 function clientInfo() {
@@ -1245,6 +1262,7 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
     specVersion: opts.specVersion,
     findings,
     toolCount: tools.length,
+    tools,
     statelessOk,
     handshakeOk,
     discoverOk,
