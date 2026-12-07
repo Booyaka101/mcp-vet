@@ -15,8 +15,17 @@
 // Prints "PORT=<n>" on stdout once listening.
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
+import { validateRoutingHeaders } from './routing-headers.mjs';
 
-const MODES = ['stateless', 'auth-legacy', 'auth-migrated', 'poisoned'];
+const MODES = [
+  'stateless',
+  'ignore-headers',
+  'legacy-header-code',
+  'route-by-header',
+  'auth-legacy',
+  'auth-migrated',
+  'poisoned',
+];
 const mode = MODES.includes(process.argv[2]) ? process.argv[2] : 'requires-init';
 
 const DRAFT07_TOOL = {
@@ -98,8 +107,10 @@ const server = createServer((req, res) => {
       res.writeHead(200, { 'content-type': 'application/json', ...extraHeaders });
       res.end(JSON.stringify(obj));
     };
-    const rpcError = (code, message) =>
-      json({ jsonrpc: '2.0', id: msg.id, error: { code, message } });
+    const rpcError = (code, message, status = 200) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code, message } }));
+    };
 
     if (msg.id == null) {
       res.writeHead(202);
@@ -144,6 +155,20 @@ const server = createServer((req, res) => {
       return rpcError(-32602, 'missing _meta (protocolVersion + clientCapabilities)');
     }
     const version = meta['io.modelcontextprotocol/protocolVersion'];
+    if (
+      mode === 'legacy-header-code' &&
+      req.headers['mcp-method'] &&
+      req.headers['mcp-method'] !== msg.method
+    ) {
+      return rpcError(-32001, 'Pre-final header mismatch code', 400);
+    }
+    if (mode === 'route-by-header' && req.headers['mcp-method'] === 'prompts/list') {
+      return rpcError(-32601, 'Method not found');
+    }
+    if (mode !== 'ignore-headers') {
+      const hdrErr = validateRoutingHeaders(req, msg, version);
+      if (hdrErr) return rpcError(hdrErr.code, hdrErr.message, hdrErr.status);
+    }
     if (version !== '2026-07-28') {
       return rpcError(-32022, `Unsupported protocol version: ${version}`);
     }

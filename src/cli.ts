@@ -208,7 +208,7 @@ function scanMain(): void {
         '  probe [options] <url|command>  connect to a RUNNING server and vet its wire behavior (alias: run)',
         '                                 (JSON Schema 2020-12 dialect, tool-metadata security checks SEC_*, and with',
         '                                 --spec-version 2026-07-28, stateless readiness, server/discover, -32602;',
-        '                                 with --spec 2026-07-28, ALSO the thirteen-check compliance suite: stateless-*,',
+        '                                 with --spec 2026-07-28, ALSO the fourteen-check compliance suite: stateless-*,',
         '                                 required-headers, deprecated-sampling/roots/logging, resultType/cacheable',
         '                                 fields, renumbered error codes, ping removal, and auth-server checks)',
       ].join('\n'),

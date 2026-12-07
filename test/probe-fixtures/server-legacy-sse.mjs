@@ -16,6 +16,7 @@
 // Prints "PORT=<n>" on stdout once listening.
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
+import { validateRoutingHeaders } from './routing-headers.mjs';
 
 const mode = process.argv[2] === 'no-endpoint' ? 'no-endpoint' : 'legacy';
 
@@ -34,13 +35,15 @@ const MODERN_TOOL = {
 /** sessionId -> the open SSE response stream of the legacy transport */
 const sseStreams = new Map();
 
-function handleModernPost(msg, res) {
+function handleModernPost(req, msg, res) {
   const json = (obj) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify(obj));
   };
-  const rpcError = (code, message) =>
-    json({ jsonrpc: '2.0', id: msg.id, error: { code, message } });
+  const rpcError = (code, message, status = 200) => {
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code, message } }));
+  };
 
   if (msg.id == null) {
     res.writeHead(202);
@@ -58,6 +61,8 @@ function handleModernPost(msg, res) {
     return rpcError(-32602, 'missing _meta (protocolVersion + clientCapabilities)');
   }
   const version = meta['io.modelcontextprotocol/protocolVersion'];
+  const hdrErr = validateRoutingHeaders(req, msg, version);
+  if (hdrErr) return rpcError(hdrErr.code, hdrErr.message, hdrErr.status);
   if (version !== '2026-07-28') {
     return rpcError(-32022, `Unsupported protocol version: ${version}`);
   }
@@ -147,7 +152,7 @@ const server = createServer((req, res) => {
     }
 
     // The migrated Streamable HTTP half.
-    handleModernPost(msg, res);
+    handleModernPost(req, msg, res);
   });
 });
 

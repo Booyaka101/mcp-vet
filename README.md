@@ -535,7 +535,7 @@ The stateless verdict is **cross-checked** before it becomes a violation: `requi
 
 ### `--spec 2026-07-28` — the extra compliance suite
 
-`--spec` is a shorthand for `--spec-version` that **also** runs thirteen additional wire-level checks *on top of* the ones above. `--spec 2026-07-28` vets against the new revision **and** adds the suite; plain `--spec-version 2026-07-28` is unchanged and never runs it, so existing CI invocations keep their exact behavior.
+`--spec` is a shorthand for `--spec-version` that **also** runs fourteen additional wire-level checks *on top of* the ones above. `--spec 2026-07-28` vets against the new revision **and** adds the suite; plain `--spec-version 2026-07-28` is unchanged and never runs it, so existing CI invocations keep their exact behavior.
 
 ```bash
 # full readiness AND the extra compliance suite
@@ -546,7 +546,8 @@ npx @booyaka/mcp-vet probe --spec 2026-07-28 node ./dist/server.js
 | --- | --- | --- |
 | `stateless-no-session` | 🔴 ERROR | sends `tools/list` with **no** `Mcp-Session-Id` and flags a server that rejects it with a session error — sessions are removed on 2026-07-28 (SEP-2567), so a stateless request must be served |
 | `stateless-no-init` | 🔴 ERROR | sends `tools/list` with **no** `initialize`/`initialized` handshake and flags a server that rejects it as uninitialized — the handshake is removed (SEP-2575); a compliant server answers the first request directly |
-| `required-headers` | 🔴 ERROR | sends a request carrying the now-required `Mcp-Method` / `Mcp-Name` routing headers and flags a server that errors on them. Skipped for **stdio** targets (there are no request headers over stdio) |
+| `required-headers` | 🔴 ERROR | sends `tools/list` carrying the `Mcp-Method` routing header and flags a server that errors on it. Skipped for **stdio** targets (there are no request headers over stdio) |
+| `header-mismatch-accepted` | 🟡 WARN | sends `tools/list` with a mismatched `Mcp-Method: prompts/list` header and flags a server that accepts it instead of rejecting with HTTP `400` / `-32020`. Skipped for **stdio** targets |
 | `deprecated-sampling` | 🟡 WARN | observes a server-initiated `sampling/createMessage` request. Sampling is deprecated in 2026-07-28 and **eligible for removal July 2027** — migrate to a direct LLM provider API |
 | `deprecated-roots` | 🟡 WARN | flags a `roots/list` that returns a result — the roots capability is deprecated |
 | `deprecated-logging` | 🟡 WARN | observes a server-emitted `notifications/message` — the MCP logging protocol is deprecated; migrate to stderr (stdio) or OpenTelemetry |
@@ -859,7 +860,7 @@ cover ground the `--spec 2026-07-28` suite covers:
 | Tool | What it is | Overlap |
 | --- | --- | --- |
 | [`@modelcontextprotocol/conformance`](https://github.com/modelcontextprotocol/conformance) — `npx @modelcontextprotocol/conformance server --url <url>` | The **official** wire test suite. Its README notes that *"dated versions through 2025-11-25 use the stateful lifecycle (initialize handshake), while the 2026 draft (2026-07-28) uses the stateless lifecycle (per-request `_meta`)"* | The authority on wire conformance. If you can boot your server, **run it** — it is more complete at the protocol level than any third-party probe, mcp-vet's included |
-| [`mcp-spec-check`](https://www.npmjs.com/package/mcp-spec-check) (Roee-Tsur) | Zero-install black-box URL probe for 2026-07-28 readiness | Already ships cache-metadata, MRTR and resources-subscribe checks — genuinely prior art for three of mcp-vet's thirteen `--spec` checks |
+| [`mcp-spec-check`](https://www.npmjs.com/package/mcp-spec-check) (Roee-Tsur) | Zero-install black-box URL probe for 2026-07-28 readiness | Already ships cache-metadata, MRTR and resources-subscribe checks — genuinely prior art for three of mcp-vet's fourteen `--spec` checks |
 | [`mcpfit`](https://github.com/printemps-tokyo/mcpfit) (printemps-tokyo) | Go CLI auditing a running server against the stateless spec | Already ships a `cache-hints` check for `ttlMs`/`cacheScope` |
 | [`@hiai-gg/agent-plugins-doctor`](https://www.npmjs.com/package/@hiai-gg/agent-plugins-doctor) (0.0.6, 2026-08-08) | Agent Plugins envelope validator: plugin.json/mcp.json/SKILL.md against the 1.0.0 spec, secret/path-traversal auditing, a client compatibility matrix, 12 autofixes | Real overlap on the *envelope* (`PLUGIN_MANIFEST_INVALID`/`PLUGIN_MCP_INVALID` territory). It says nothing about MCP protocol revisions, the SSE deprecation, or the server source a plugin bundles. That protocol-inside-the-envelope audit is what `mcp-vet plugin` adds |
 

@@ -79,6 +79,7 @@ export type RuntimeRuleId =
   | 'stateless-no-session'
   | 'stateless-no-init'
   | 'required-headers'
+  | 'header-mismatch-accepted'
   | 'deprecated-sampling'
   | 'deprecated-roots'
   | 'deprecated-logging'
@@ -102,6 +103,7 @@ export const ALL_RUNTIME_RULE_IDS: RuntimeRuleId[] = [
   'stateless-no-session',
   'stateless-no-init',
   'required-headers',
+  'header-mismatch-accepted',
   'deprecated-sampling',
   'deprecated-roots',
   'deprecated-logging',
