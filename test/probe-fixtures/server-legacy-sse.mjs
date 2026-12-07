@@ -16,6 +16,7 @@
 // Prints "PORT=<n>" on stdout once listening.
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
+import { validateRoutingHeaders } from './routing-headers.mjs';
 
 const mode = process.argv[2] === 'no-endpoint' ? 'no-endpoint' : 'legacy';
 
@@ -60,15 +61,8 @@ function handleModernPost(req, msg, res) {
     return rpcError(-32602, 'missing _meta (protocolVersion + clientCapabilities)');
   }
   const version = meta['io.modelcontextprotocol/protocolVersion'];
-  if (req.headers['mcp-method'] && req.headers['mcp-method'] !== msg.method) {
-    return rpcError(-32020, 'HeaderMismatch: Mcp-Method does not match body.method', 400);
-  }
-  if (msg.method === 'tools/list' && req.headers['mcp-name']) {
-    return rpcError(-32020, 'HeaderMismatch: unexpected Mcp-Name on tools/list', 400);
-  }
-  if (req.headers['mcp-protocol-version'] && req.headers['mcp-protocol-version'] !== version) {
-    return rpcError(-32020, 'HeaderMismatch: MCP-Protocol-Version does not match _meta', 400);
-  }
+  const hdrErr = validateRoutingHeaders(req, msg, version);
+  if (hdrErr) return rpcError(hdrErr.code, hdrErr.message, hdrErr.status);
   if (version !== '2026-07-28') {
     return rpcError(-32022, `Unsupported protocol version: ${version}`);
   }

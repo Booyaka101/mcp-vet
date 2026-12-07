@@ -919,9 +919,32 @@ async function runSpecChecks(
             { 'mcp-method': 'prompts/list' },
           );
           if (mismatchResp.error) {
-            notes.push(
-              'required-headers: passed — server accepted Mcp-Method and rejected a mismatched Mcp-Method header',
-            );
+            const mCode = mismatchResp.error.code;
+            const mMsg = mismatchResp.error.message ?? '';
+            if (mCode === -32001) {
+              findings.push(
+                runtimeFinding(
+                  'legacy-error-code-renumbered',
+                  label,
+                  'mismatched Mcp-Method header was answered with the pre-final code -32001 (final 2026-07-28 code: -32020)',
+                ),
+              );
+              notes.push(
+                'required-headers: passed (accepted Mcp-Method) · legacy-error-code-renumbered: WARN — header mismatch returned pre-final -32001 instead of -32020',
+              );
+            } else if (
+              mCode === -32020 ||
+              mCode === -400 ||
+              /mismatch|header|mcp-method/i.test(mMsg)
+            ) {
+              notes.push(
+                `required-headers: passed — server accepted Mcp-Method and rejected a mismatched Mcp-Method header (${mCode ?? 'error'})`,
+              );
+            } else {
+              notes.push(
+                `required-headers: passed (accepted Mcp-Method) · header-mismatch check inconclusive — server returned ${mCode ?? '?'} instead of -32020 / HTTP 400`,
+              );
+            }
           } else {
             findings.push(
               runtimeFinding(

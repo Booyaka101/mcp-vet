@@ -690,6 +690,36 @@ test('header-mismatch-accepted: an HTTP server ignoring mismatched Mcp-Method WA
   }
 });
 
+test('required-headers: pre-final -32001 on Mcp-Method mismatch reports legacy-error-code-renumbered, not header-mismatch-accepted', async () => {
+  const srv = await startHttpFixture('legacy-header-code');
+  try {
+    const res = await runProbeJson([...SPEC, srv.url]);
+    assert.equal(res.status, 1, res.stderr);
+    const ids = res.findings.map((f) => f.patternId);
+    assert.ok(
+      ids.includes('legacy-error-code-renumbered'),
+      `expected legacy-error-code-renumbered, got ${JSON.stringify(ids)}`,
+    );
+    assert.ok(!ids.includes('header-mismatch-accepted'));
+  } finally {
+    srv.kill();
+  }
+});
+
+test('required-headers: unrelated RPC error (-32601) on mismatched Mcp-Method is reported as inconclusive rather than pass', async () => {
+  const srv = await startHttpFixture('route-by-header');
+  try {
+    const res = await runProbe([...SPEC, srv.url]);
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(
+      res.stdout.includes('header-mismatch check inconclusive'),
+      `expected inconclusive note in stdout:\n${res.stdout}`,
+    );
+  } finally {
+    srv.kill();
+  }
+});
+
 test('invalid --spec is an operational error (exit 2) naming the valid values', async () => {
   const res = await runProbe(['--spec', '2099-01-01', stateless]);
   assert.equal(res.status, 2);

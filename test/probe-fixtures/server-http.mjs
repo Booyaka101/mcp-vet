@@ -15,8 +15,17 @@
 // Prints "PORT=<n>" on stdout once listening.
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
+import { validateRoutingHeaders } from './routing-headers.mjs';
 
-const MODES = ['stateless', 'ignore-headers', 'auth-legacy', 'auth-migrated', 'poisoned'];
+const MODES = [
+  'stateless',
+  'ignore-headers',
+  'legacy-header-code',
+  'route-by-header',
+  'auth-legacy',
+  'auth-migrated',
+  'poisoned',
+];
 const mode = MODES.includes(process.argv[2]) ? process.argv[2] : 'requires-init';
 
 const DRAFT07_TOOL = {
@@ -146,16 +155,19 @@ const server = createServer((req, res) => {
       return rpcError(-32602, 'missing _meta (protocolVersion + clientCapabilities)');
     }
     const version = meta['io.modelcontextprotocol/protocolVersion'];
+    if (
+      mode === 'legacy-header-code' &&
+      req.headers['mcp-method'] &&
+      req.headers['mcp-method'] !== msg.method
+    ) {
+      return rpcError(-32001, 'Pre-final header mismatch code', 400);
+    }
+    if (mode === 'route-by-header' && req.headers['mcp-method'] === 'prompts/list') {
+      return rpcError(-32601, 'Method not found');
+    }
     if (mode !== 'ignore-headers') {
-      if (req.headers['mcp-method'] && req.headers['mcp-method'] !== msg.method) {
-        return rpcError(-32020, 'HeaderMismatch: Mcp-Method does not match body.method', 400);
-      }
-      if (msg.method === 'tools/list' && req.headers['mcp-name']) {
-        return rpcError(-32020, 'HeaderMismatch: unexpected Mcp-Name on tools/list', 400);
-      }
-      if (req.headers['mcp-protocol-version'] && req.headers['mcp-protocol-version'] !== version) {
-        return rpcError(-32020, 'HeaderMismatch: MCP-Protocol-Version does not match _meta', 400);
-      }
+      const hdrErr = validateRoutingHeaders(req, msg, version);
+      if (hdrErr) return rpcError(hdrErr.code, hdrErr.message, hdrErr.status);
     }
     if (version !== '2026-07-28') {
       return rpcError(-32022, `Unsupported protocol version: ${version}`);
