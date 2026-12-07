@@ -16,7 +16,7 @@
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 
-const MODES = ['stateless', 'auth-legacy', 'auth-migrated', 'poisoned'];
+const MODES = ['stateless', 'ignore-headers', 'auth-legacy', 'auth-migrated', 'poisoned'];
 const mode = MODES.includes(process.argv[2]) ? process.argv[2] : 'requires-init';
 
 const DRAFT07_TOOL = {
@@ -98,8 +98,10 @@ const server = createServer((req, res) => {
       res.writeHead(200, { 'content-type': 'application/json', ...extraHeaders });
       res.end(JSON.stringify(obj));
     };
-    const rpcError = (code, message) =>
-      json({ jsonrpc: '2.0', id: msg.id, error: { code, message } });
+    const rpcError = (code, message, status = 200) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code, message } }));
+    };
 
     if (msg.id == null) {
       res.writeHead(202);
@@ -144,6 +146,17 @@ const server = createServer((req, res) => {
       return rpcError(-32602, 'missing _meta (protocolVersion + clientCapabilities)');
     }
     const version = meta['io.modelcontextprotocol/protocolVersion'];
+    if (mode !== 'ignore-headers') {
+      if (req.headers['mcp-method'] && req.headers['mcp-method'] !== msg.method) {
+        return rpcError(-32020, 'HeaderMismatch: Mcp-Method does not match body.method', 400);
+      }
+      if (msg.method === 'tools/list' && req.headers['mcp-name']) {
+        return rpcError(-32020, 'HeaderMismatch: unexpected Mcp-Name on tools/list', 400);
+      }
+      if (req.headers['mcp-protocol-version'] && req.headers['mcp-protocol-version'] !== version) {
+        return rpcError(-32020, 'HeaderMismatch: MCP-Protocol-Version does not match _meta', 400);
+      }
+    }
     if (version !== '2026-07-28') {
       return rpcError(-32022, `Unsupported protocol version: ${version}`);
     }

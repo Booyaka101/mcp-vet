@@ -299,9 +299,12 @@ function openHttp(
     headers['content-type'] = 'application/json';
     headers.accept = 'application/json, text/event-stream';
     if (sessionId) headers['mcp-session-id'] = sessionId;
-    // 2026-07-28 Streamable HTTP requires an Mcp-Method routing header that
-    // mirrors the JSON-RPC body.
-    if (specVersion === '2026-07-28') headers['mcp-method'] = method;
+    // 2026-07-28 Streamable HTTP requires Mcp-Method and MCP-Protocol-Version
+    // headers that mirror the JSON-RPC body.
+    if (specVersion === '2026-07-28') {
+      headers['mcp-method'] = method;
+      headers['mcp-protocol-version'] = '2026-07-28';
+    }
     if (extraHeaders) for (const [k, v] of Object.entries(extraHeaders)) headers[k.toLowerCase()] = v;
     let res: Response;
     try {
@@ -817,11 +820,12 @@ async function sniffLegacySse(
 }
 
 /**
- * Runs the thirteen `--spec 2026-07-28` compliance checks and returns the
+ * Runs the fourteen `--spec 2026-07-28` compliance checks and returns the
  * findings plus human-readable notes to fold into the ProbeResult:
  *   1. stateless-no-session          ERROR — a no-session request must not be refused
  *   2. stateless-no-init             ERROR — a no-handshake request must be answered
- *   3. required-headers              ERROR — Mcp-Method/Mcp-Name must be accepted (HTTP)
+ *   3. required-headers              ERROR — Mcp-Method must be accepted (HTTP)
+ *   3b. header-mismatch-accepted     WARN  — mismatched Mcp-Method must be rejected (HTTP)
  *   4. deprecated-sampling           WARN  — server issued sampling/createMessage
  *   5. deprecated-roots              WARN  — roots/list returned a result
  *   6. deprecated-logging            WARN  — server emitted notifications/message
@@ -891,8 +895,8 @@ async function runSpecChecks(
       notes.push('stateless-no-session / stateless-no-init: inconclusive — no tools array in the answer');
     }
 
-    // Check 3 — the required Mcp-Method / Mcp-Name routing headers (HTTP only;
-    // stdio has no request headers).
+    // Check 3 — the required Mcp-Method routing header and mismatch rejection
+    // (HTTP only; stdio has no request headers).
     if (!isHttp) {
       notes.push(
         'required-headers: skipped — Mcp-Method/Mcp-Name are a Streamable HTTP concern; target is stdio',
@@ -902,16 +906,42 @@ async function runSpecChecks(
       try {
         hdrResp = await conn.request('tools/list', { _meta: statelessMeta() }, opts.timeoutMs, {
           'mcp-method': 'tools/list',
-          'mcp-name': 'tools/list',
         });
       } catch (err) {
         hdrResp = { error: { message: (err as Error).message } };
       }
       if (!hdrResp.error) {
-        notes.push('required-headers: passed — server accepted a request carrying Mcp-Method and Mcp-Name');
+        try {
+          const mismatchResp = await conn.request(
+            'tools/list',
+            { _meta: statelessMeta() },
+            opts.timeoutMs,
+            { 'mcp-method': 'prompts/list' },
+          );
+          if (mismatchResp.error) {
+            notes.push(
+              'required-headers: passed — server accepted Mcp-Method and rejected a mismatched Mcp-Method header',
+            );
+          } else {
+            findings.push(
+              runtimeFinding(
+                'header-mismatch-accepted',
+                label,
+                'tools/list carrying mismatched header Mcp-Method: prompts/list was accepted instead of rejected with HTTP 400 / -32020',
+              ),
+            );
+            notes.push(
+              'required-headers: passed (accepted Mcp-Method) · header-mismatch-accepted: WARN — mismatched Mcp-Method header was not rejected',
+            );
+          }
+        } catch (err) {
+          notes.push(
+            `required-headers: passed — server accepted Mcp-Method (mismatch check inconclusive: ${(err as Error).message})`,
+          );
+        }
       } else if (/header|mcp-method|mcp-name|routing/i.test(hdrResp.error.message ?? '')) {
         const evidence =
-          `tools/list carrying the Mcp-Method/Mcp-Name headers was rejected: ${hdrResp.error.code ?? '?'} ${hdrResp.error.message ?? ''}`.trim();
+          `tools/list carrying the Mcp-Method header was rejected: ${hdrResp.error.code ?? '?'} ${hdrResp.error.message ?? ''}`.trim();
         findings.push(runtimeFinding('required-headers', label, evidence));
         notes.push('required-headers: FAIL — server errored on the required routing headers');
       } else {
@@ -1050,7 +1080,9 @@ async function runSpecChecks(
         ...statelessMeta(),
         'io.modelcontextprotocol/protocolVersion': '2099-01-01',
       };
-      const r = await conn.request('tools/list', { _meta: bogus }, opts.timeoutMs);
+      const r = await conn.request('tools/list', { _meta: bogus }, opts.timeoutMs, {
+        'mcp-protocol-version': '2099-01-01',
+      });
       const code = r.error?.code;
       if (code === -32001 || code === -32003 || code === -32004) {
         const renumbered = { '-32001': '-32020', '-32003': '-32021', '-32004': '-32022' }[String(code) as '-32001'];

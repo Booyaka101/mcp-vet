@@ -405,10 +405,20 @@ export const RUNTIME_RULES: Record<RuntimeRuleId, RuntimeRuleMeta> = {
     label: 'rejects the required Mcp-Method / Mcp-Name headers',
     severity: 'ERROR',
     explanation:
-      'The 2026-07-28 Streamable HTTP transport requires each request to carry Mcp-Method and Mcp-Name routing headers that mirror the JSON-RPC body. This server errored on a request that set them, so it will reject conforming 2026-07-28 clients.',
+      'The 2026-07-28 Streamable HTTP transport requires each request to carry Mcp-Method (and Mcp-Name on named calls) routing headers that mirror the JSON-RPC body. This server errored on a tools/list request carrying Mcp-Method, so it will reject conforming 2026-07-28 clients.',
     after:
       'Accept (and, per spec, validate against the body) the Mcp-Method and Mcp-Name request headers rather than rejecting them.',
     docUrl: SPEC_URL,
+  },
+  'header-mismatch-accepted': {
+    id: 'header-mismatch-accepted',
+    label: 'does not reject mismatched Mcp-Method header',
+    severity: 'WARN',
+    explanation:
+      'The 2026-07-28 Streamable HTTP transport requires servers to validate that the Mcp-Method header matches the JSON-RPC body method and reject mismatches with HTTP 400 and error -32020 (HeaderMismatch). This server accepted a tools/list body carrying a mismatched Mcp-Method header.',
+    after:
+      'Compare the Mcp-Method header (and Mcp-Name on named calls) against the JSON-RPC body and return HTTP 400 with JSON-RPC error code -32020 (HeaderMismatch) on mismatch.',
+    docUrl: CHANGELOG_URL,
   },
   'deprecated-sampling': {
     id: 'deprecated-sampling',

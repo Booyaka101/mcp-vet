@@ -638,7 +638,7 @@ test('the compliance suite is GATED behind --spec (plain --spec-version 2026-07-
   }
 });
 
-test('required-headers: an HTTP server that accepts Mcp-Method/Mcp-Name passes (note surfaced)', async () => {
+test('required-headers: a strict 2026-07-28 HTTP server (rejecting spurious Mcp-Name and mismatched Mcp-Method) passes cleanly', async () => {
   const srv = await startHttpFixture('stateless');
   try {
     const res = await runProbe([...SPEC, srv.url]);
@@ -647,8 +647,46 @@ test('required-headers: an HTTP server that accepts Mcp-Method/Mcp-Name passes (
       res.stdout.includes('required-headers: passed'),
       `required-headers ran and passed on HTTP:\n${res.stdout}`,
     );
+    const jsonRes = await runProbeJson([...SPEC, srv.url]);
+    assert.equal(jsonRes.status, 0, jsonRes.stderr);
+    assert.deepEqual(jsonRes.findings, []);
   } finally {
     srv.kill();
+  }
+});
+
+test('header-mismatch-accepted: an HTTP server ignoring mismatched Mcp-Method WARNs, gates on --spec, and emits SARIF', async () => {
+  const srv = await startHttpFixture('ignore-headers');
+  const out = mkdtempSync(join(tmpdir(), 'mcp-vet-probe-hdr-'));
+  const sarifPath = join(out, 'probe-hdr.sarif');
+  try {
+    const res = await runProbeJson([...SPEC, srv.url]);
+    assert.equal(res.status, 0, `WARN-only must not fail default gate\n${res.stderr}`);
+    assert.deepEqual(
+      res.findings.map((f) => f.patternId),
+      ['header-mismatch-accepted'],
+      JSON.stringify(res.findings, null, 2),
+    );
+    assert.equal(res.findings[0].severity, 'WARN');
+
+    const failAny = await runProbe([...SPEC, '--fail-on', 'any', srv.url]);
+    assert.equal(failAny.status, 1, failAny.stderr);
+
+    const gated = await runProbeJson(['--spec-version', '2026-07-28', '--timeout', '1200', srv.url]);
+    assert.equal(gated.status, 0, gated.stderr);
+    assert.deepEqual(gated.findings, []);
+
+    const sarifRes = await runProbe([...SPEC, '--sarif', sarifPath, '--quiet', srv.url]);
+    assert.equal(sarifRes.status, 0, sarifRes.stderr);
+    const sarif = JSON.parse(readFileSync(sarifPath, 'utf8'));
+    const driverIds = new Set(sarif.runs[0].tool.driver.rules.map((r) => r.id));
+    assert.ok(driverIds.has('header-mismatch-accepted'), 'SARIF driver includes header-mismatch-accepted');
+    const result = sarif.runs[0].results.find((r) => r.ruleId === 'header-mismatch-accepted');
+    assert.ok(result, 'SARIF results include header-mismatch-accepted');
+    assert.equal(result.level, 'warning');
+  } finally {
+    srv.kill();
+    rmSync(out, { recursive: true, force: true });
   }
 });
 

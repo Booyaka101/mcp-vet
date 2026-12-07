@@ -34,13 +34,15 @@ const MODERN_TOOL = {
 /** sessionId -> the open SSE response stream of the legacy transport */
 const sseStreams = new Map();
 
-function handleModernPost(msg, res) {
+function handleModernPost(req, msg, res) {
   const json = (obj) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify(obj));
   };
-  const rpcError = (code, message) =>
-    json({ jsonrpc: '2.0', id: msg.id, error: { code, message } });
+  const rpcError = (code, message, status = 200) => {
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code, message } }));
+  };
 
   if (msg.id == null) {
     res.writeHead(202);
@@ -58,6 +60,15 @@ function handleModernPost(msg, res) {
     return rpcError(-32602, 'missing _meta (protocolVersion + clientCapabilities)');
   }
   const version = meta['io.modelcontextprotocol/protocolVersion'];
+  if (req.headers['mcp-method'] && req.headers['mcp-method'] !== msg.method) {
+    return rpcError(-32020, 'HeaderMismatch: Mcp-Method does not match body.method', 400);
+  }
+  if (msg.method === 'tools/list' && req.headers['mcp-name']) {
+    return rpcError(-32020, 'HeaderMismatch: unexpected Mcp-Name on tools/list', 400);
+  }
+  if (req.headers['mcp-protocol-version'] && req.headers['mcp-protocol-version'] !== version) {
+    return rpcError(-32020, 'HeaderMismatch: MCP-Protocol-Version does not match _meta', 400);
+  }
   if (version !== '2026-07-28') {
     return rpcError(-32022, `Unsupported protocol version: ${version}`);
   }
@@ -147,7 +158,7 @@ const server = createServer((req, res) => {
     }
 
     // The migrated Streamable HTTP half.
-    handleModernPost(msg, res);
+    handleModernPost(req, msg, res);
   });
 });
 
