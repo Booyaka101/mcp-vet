@@ -25,6 +25,8 @@ const {
   discoverClientConfigCandidates,
   canonicalJson,
   hashToolDefinition,
+  detectConfigSecretLiteral,
+  redactSecretsInText,
   AUDIT_RULES,
   ALL_AUDIT_RULE_IDS,
 } = require('../dist/index.js');
@@ -850,6 +852,22 @@ test('audit respects .mcpvetrc.json defaults plus --only / --disable flags and e
     srv.kill();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('secret literal detection and URL userinfo redaction run in linear time on adversarial inputs', () => {
+  const spacesInput = 'Basic ' + ' '.repeat(50_000) + 'x';
+  const aInput = 'A'.repeat(50_000);
+  const t0 = Date.now();
+  assert.equal(detectConfigSecretLiteral('Authorization', 'Basic ' + ' '.repeat(50_000)), null);
+  assert.ok(detectConfigSecretLiteral('Authorization', spacesInput) === null);
+  assert.equal(redactSecretsInText(aInput), aInput);
+  const elapsedMs = Date.now() - t0;
+  assert.ok(elapsedMs < 500, `expected linear execution (<500ms), took ${elapsedMs}ms`);
+
+  const nestedAtUrl = 'email bob@example.org https://alice:p@ss99@mcp.example.com/mcp?next=https://c:sec@b.org';
+  const redacted = redactSecretsInText(nestedAtUrl);
+  assert.equal(redacted, 'email bob@example.org https://[REDACTED]@mcp.example.com/mcp?next=https://[REDACTED]@b.org');
+  assert.ok(detectConfigSecretLiteral('Authorization', 'Bearer   SecretToken12345'));
 });
 
 test('audit rules registry carries valid metadata and no /draft/ docUrls', () => {

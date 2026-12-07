@@ -864,7 +864,14 @@ const PATH_VALUE_RE = /^(?:~[/\\]|[/\\]|\.[/\\]|\.\.[/\\]|[A-Za-z]:[/\\])/;
 const KNOWN_TOKEN_RE =
   /\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,}|AIza[0-9A-Za-z_-]{20,}|npm_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+)\b|-----BEGIN [A-Z ]*PRIVATE KEY-----/;
 
-const AUTH_SCHEME_RE = /^(Bearer|Basic|Token|ApiKey)\s+(.+)$/i;
+const AUTH_SCHEME_PREFIX_RE = /^(Bearer|Basic|Token|ApiKey)(?=\s)/i;
+
+function parseAuthScheme(val: string): [string, string] | null {
+  const m = AUTH_SCHEME_PREFIX_RE.exec(val);
+  if (!m) return null;
+  const rest = val.slice(m[1].length).trim();
+  return rest ? [m[1], rest] : null;
+}
 
 export interface SecretLiteralDetection {
   confidence: 'high' | 'medium';
@@ -882,14 +889,14 @@ export function detectConfigSecretLiteral(key: string, rawValue: string): Secret
   if (!val) return null;
   if (PLACEHOLDER_VALUE_RE.test(val)) return null;
 
-  const authMatch = AUTH_SCHEME_RE.exec(val);
+  const authMatch = parseAuthScheme(val);
   if (authMatch) {
-    const inner = authMatch[2].trim();
+    const [scheme, inner] = authMatch;
     if (!inner || PLACEHOLDER_VALUE_RE.test(inner)) return null;
     if (KNOWN_TOKEN_RE.test(inner) || (inner.length >= 8 && !/^(.)\1+$/.test(inner))) {
       return {
         confidence: 'high',
-        reason: `${authMatch[1]} credential literal`,
+        reason: `${scheme} credential literal`,
         secrets: [val, inner],
       };
     }
@@ -1032,6 +1039,43 @@ export function detectArgsSecretLiterals(args: string[]): ArgSecretLiteralDetect
   return hits;
 }
 
+function redactUrlUserinfo(text: string): string {
+  let out = '';
+  let pos = 0;
+  while (pos < text.length) {
+    const protoIdx = text.indexOf('://', pos);
+    if (protoIdx === -1) {
+      out += text.slice(pos);
+      break;
+    }
+    let schemeStart = protoIdx;
+    while (schemeStart > pos && /[A-Za-z0-9+.-]/.test(text[schemeStart - 1])) {
+      schemeStart--;
+    }
+    const scheme = text.slice(schemeStart, protoIdx);
+    if (!scheme || !/[A-Za-z]/.test(scheme[0])) {
+      out += text.slice(pos, protoIdx + 3);
+      pos = protoIdx + 3;
+      continue;
+    }
+    const authStart = protoIdx + 3;
+    let scan = authStart;
+    let atIdx = -1;
+    while (scan < text.length && !/[\s/?#"'`]/.test(text[scan])) {
+      if (text[scan] === '@') atIdx = scan;
+      scan++;
+    }
+    if (atIdx > authStart) {
+      out += text.slice(pos, authStart) + '[REDACTED]';
+      pos = atIdx;
+    } else {
+      out += text.slice(pos, authStart);
+      pos = authStart;
+    }
+  }
+  return out;
+}
+
 /**
  * Redact known plaintext secrets, URL `user:pass@` credentials, Authorization
  * scheme payloads, and recognized token signatures from text before it enters
@@ -1045,8 +1089,8 @@ export function redactSecretsInText(text: string, extraSecrets: Iterable<string>
   for (const s of secrets) {
     out = out.split(s).join('[REDACTED]');
   }
-  // Redact userinfo in http(s)/ftp URLs: https://user:pass@host -> https://[REDACTED]@host
-  out = out.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s@]+)@/g, '$1[REDACTED]@');
+  // Redact userinfo in http(s)/ftp URLs in linear time: https://user:pass@host -> https://[REDACTED]@host
+  out = redactUrlUserinfo(out);
   // Redact secret-like URL query parameter values
   out = out.replace(
     /([?&](?:token|api[_-]?key|apikey|secret|password|auth|access_token|key)=)([^&\s"'`#]+)/gi,
