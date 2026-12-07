@@ -4,6 +4,31 @@ All notable changes to `mcp-vet` are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.1]
+
+### Security
+
+- Replace polynomial-backtracking regular expressions in `detectConfigSecretLiteral` (auth scheme parsing) and `redactSecretsInText` (URL userinfo masking) with linear `O(n)` string scans, resolving both CodeQL `js/polynomial-redos` alerts.
+
+## [0.17.0]
+
+### Added
+
+- `mcp-vet audit` subcommand (`src/audit-cli.ts`, `src/client-audit.ts`) for offline AI-client MCP configuration discovery and auditing across Claude Desktop, Cursor (`~/.cursor/mcp.json`), Claude Code (`.mcp.json` and `~/.claude.json`, including `projects.*.mcpServers`), VS Code (`.vscode/mcp.json` and user `mcp.json`, with JSONC comment/trailing-comma tolerance), Windsurf (`mcp_config.json`), and Gemini CLI (`~/.gemini/settings.json`), plus repeatable `--client-config <path>` and `--home` / `--cwd` (`MCP_VET_HOME` / `MCP_VET_CWD`) overrides.
+- Dedicated `AuditRuleId` (`src/types.ts`) and `AUDIT_RULES` (`src/rules.ts`) anchored in `SECURITY_BEST_PRACTICES_URL`, added to `.mcpvetrc.schema.json` (`schema/mcpvetrc.schema.json`), `ConfigRuleId` (`src/config.ts`), and rule suppression sets (`src/suppress.ts`):
+  - `SEC_CLIENT_INSECURE_URL`: flags plaintext remote `http://` endpoints (`ERROR`, exempting loopback `localhost`/`127.0.0.1`/`[::1]`) and unsupported schemes (`WARN`).
+  - `SEC_CLIENT_SECRET_LITERAL`: warns on plaintext tokens/keys embedded directly in client `env`, `headers`, CLI `args` (`--token`, `--api-key`, standalone token prefixes), or URL `user:pass@` / `?token=` query parameters (`detectConfigSecretLiteral`, `detectArgsSecretLiterals`, `detectUrlSecretLiterals`), while masking secret values across terminal output, probe notices, JSON, and SARIF.
+  - `SEC_CROSS_SERVER_SHADOWING`: correlates live tool inventories per client config and across user + workspace configs of the same AI client during `--probe`, reporting `ERROR` for duplicate tool name collisions, general override phrasing, or direct override verbs targeting another server's tool, and `WARN` for cross-server tool name references.
+  - `SEC_TOOL_PIN_MISMATCH`: verifies live `tools/list` definitions against a deterministic SHA-256 lockfile (with case-insensitive lookup on Windows) and reports added, removed, and mutated (`name`, `title`, `description`, `inputSchema`, `outputSchema`) fields.
+- Opt-in live probing safety gate on `mcp-vet audit`: refuses to spawn stdio servers unless `--probe` is explicitly passed (listing all discovered targets safely), prints launched servers before probing, skips `disabled: true` entries cleanly, expands `${env:VAR}` / `${VAR}` / `%VAR%` runtime placeholders safely when probing, supports `.mcpvetrc.json` (`--config`) plus `--only` and `--disable` filtering, and reuses `probeServer` with optional stdio `env`/`cwd` and HTTP `headers` (`src/probe.ts`).
+- Deterministic canonical JSON and SHA-256 tool pinning (`src/pinning.ts`) implementing `canonicalJson`, `extractCanonicalTool`, `hashToolDefinition`, `loadPinFile`, `savePinFile`, `verifyToolPins`, `--pin [file]`, and `--verify-pins [file]` (default `.mcp-vet-pins.json`).
+- Exported client-audit, pinning, security correlation, URL validation, and terminal reporting APIs from `src/index.ts`.
+- Comprehensive audit, shadowing, redaction (`env`/`headers`/`args`/URL), JSONC, `.mcpvetrc.json`, disabled-server, and rug-pull tests in `test/audit.test.mjs` and `test/audit-fixtures/mock-server.mjs`.
+
+### Changed
+
+- Extracted shared config parsing, line-location, hidden-Unicode sanitization, and URL validation helpers into `src/config-utils.ts`, config-error recording inside `src/client-audit.ts`, and shared `emitSubcommandOutput` / `printGroupedFindings` helpers in `src/reporters.ts`, keeping pairwise new-module `difflib` similarity under 41%.
+
 ## [0.16.0]
 
 ### Added

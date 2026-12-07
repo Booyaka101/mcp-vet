@@ -19,10 +19,12 @@ import {
   PY_SDK_RULES,
   TS_SDK_RULES,
   SECURITY_RULES,
+  AUDIT_RULES,
 } from './rules';
 import { ScanResult } from './scanner';
 import type { ProbeResult } from './probe';
 import type { PluginVetResult } from './inputs/plugin';
+import type { ClientAuditResult } from './client-audit';
 import {
   SPEC_URL,
   SPEC_DATE,
@@ -79,7 +81,8 @@ const SDK_GROUPS: {
 ];
 
 const isSdkFinding = (f: Finding): boolean => SDK_GROUPS.some((g) => f.patternId in g.registry);
-const isSecurityFinding = (f: Finding): boolean => f.patternId in SECURITY_RULES;
+const isSecurityFinding = (f: Finding): boolean =>
+  f.patternId in SECURITY_RULES || f.patternId in AUDIT_RULES;
 
 /**
  * "22 spec rules, 0 breaking; 12 Python SDK rules, 2 advisory" — one clause per
@@ -375,6 +378,7 @@ export function renderSarif(result: Pick<ScanResult, 'findings'>): string {
   pushFiredRules(PY_SDK_RULES);
   pushFiredRules(TS_SDK_RULES);
   pushFiredRules(SECURITY_RULES);
+  pushFiredRules(AUDIT_RULES);
 
   const results = result.findings.map((f) => {
     // Prefer a cwd-relative posix uri; if the file lives outside cwd (relative
@@ -480,6 +484,36 @@ export function reportProbeTerminal(result: ProbeResult, opts: TerminalOptions =
   console.log(c.gray(see));
 }
 
+function printGroupedFindings(
+  findings: Finding[],
+  c: any,
+  labels: { before: string; after: string },
+): void {
+  let currentFile = '';
+  for (const f of findings) {
+    if (f.file !== currentFile) {
+      currentFile = f.file;
+      console.log('');
+      console.log(c.underline(f.file));
+    }
+    const sev =
+      f.severity === 'BREAKING' || f.severity === 'ERROR' || f.severity === 'FATAL'
+        ? c.red.bold(f.severity)
+        : f.severity === 'INFO'
+          ? c.cyan.bold('INFO')
+          : c.yellow.bold(f.severity);
+    const loc = c.cyan(`${f.file}:${f.line}${f.column ? ':' + f.column : ''}`);
+    const sec = f.section ? c.gray(`§${f.section}`) + ' ' : '';
+    const conf = c.gray(`[${f.confidence}]`);
+    console.log(`${loc}  ${sev}  ${c.bold(f.patternId)} ${sec}${conf}`);
+    console.log(indent(f.explanation, '    '));
+    console.log(c.gray(`    — ${labels.before}:`));
+    console.log(indent(f.before, '      '));
+    console.log(c.gray(`    + ${labels.after}:`));
+    console.log(c.green(indent(f.after, '      ')));
+  }
+}
+
 /** (g) Terminal report for `mcp-vet plugin` — Agent Plugins 1.0 package findings. */
 export function reportPluginTerminal(result: PluginVetResult, opts: TerminalOptions = {}): void {
   const c = makeChalk(opts.color);
@@ -506,29 +540,7 @@ export function reportPluginTerminal(result: PluginVetResult, opts: TerminalOpti
     return;
   }
 
-  let currentFile = '';
-  for (const f of findings) {
-    if (f.file !== currentFile) {
-      currentFile = f.file;
-      console.log('');
-      console.log(c.underline(f.file));
-    }
-    const sev =
-      f.severity === 'BREAKING' || f.severity === 'FATAL'
-        ? c.red.bold(f.severity)
-        : f.severity === 'INFO'
-          ? c.cyan.bold('INFO')
-          : c.yellow.bold(f.severity);
-    const loc = c.cyan(`${f.file}:${f.line}${f.column ? ':' + f.column : ''}`);
-    const sec = f.section ? c.gray(`§${f.section}`) + ' ' : '';
-    const conf = c.gray(`[${f.confidence}]`);
-    console.log(`${loc}  ${sev}  ${c.bold(f.patternId)} ${sec}${conf}`);
-    console.log(indent(f.explanation, '    '));
-    console.log(c.gray('    — before:'));
-    console.log(indent(f.before, '      '));
-    console.log(c.gray('    + after:'));
-    console.log(c.green(indent(f.after, '      ')));
-  }
+  printGroupedFindings(findings, c, { before: 'before', after: 'after' });
 
   console.log('');
   const order: Severity[] = ['FATAL', 'BREAKING', 'DEPRECATED', 'TOLERATED', 'INFO'];
@@ -541,6 +553,90 @@ export function reportPluginTerminal(result: PluginVetResult, opts: TerminalOpti
   console.log(failing ? c.red.bold(summary) : c.yellow.bold(summary));
   const secUrl = findings.some(isSecurityFinding) ? `, ${SECURITY_BEST_PRACTICES_URL}` : '';
   console.log(c.gray(`See https://agent-plugins.org/specification and ${SPEC_URL}${secUrl}`));
+}
+
+/** (h) Terminal report for `mcp-vet audit` — client configs, cross-server shadowing, and tool pins. */
+export function reportAuditTerminal(result: ClientAuditResult, opts: TerminalOptions = {}): void {
+  const c = makeChalk(opts.color);
+  const { findings } = result;
+  const presentConfigs = result.configs.filter((cfg) => cfg.exists).length;
+  const probedOk = result.probedServers.filter((p) => p.ok).length;
+  const probeClause = result.probeEnabled
+    ? ` (${probedOk}/${result.probedServers.length} probed)`
+    : ' (offline)';
+
+  console.log(
+    c.bold('mcp-vet audit') +
+      c.gray(
+        ` — ${presentConfigs} config(s) discovered · ${result.servers.length} server(s) configured${probeClause}`,
+      ),
+  );
+  for (const n of result.notes) console.log(c.gray(`  note: ${n}`));
+
+  if (findings.length === 0) {
+    console.log(
+      c.green(
+        result.probeEnabled
+          ? '✔ mcp-vet: no client configuration, cross-server shadowing, or tool-pin issues found'
+          : '✔ mcp-vet: no client configuration security issues found',
+      ),
+    );
+    return;
+  }
+
+  printGroupedFindings(findings, c, { before: 'evidence', after: 'recommended fix' });
+
+  console.log('');
+  const errors = findings.filter(
+    (f) => f.severity === 'ERROR' || f.severity === 'BREAKING' || f.severity === 'FATAL',
+  ).length;
+  const warns = findings.length - errors;
+  const summary = `${findings.length} violation(s): ${errors} ERROR, ${warns} WARN`;
+  console.log(errors > 0 ? c.red.bold(summary) : c.yellow.bold(summary));
+  console.log(c.gray(`See ${SECURITY_BEST_PRACTICES_URL} and ${SPEC_URL}`));
+}
+
+export interface SubcommandOutputOptions {
+  failOn: 'breaking' | 'any' | 'none';
+  json?: boolean;
+  sarif?: string | boolean;
+  quiet?: boolean;
+  notes?: string[];
+}
+
+/** Shared JSON/SARIF/exit-code emitter for subcommands (`probe`, `plugin`, `audit`). */
+export function emitSubcommandOutput(
+  result: { findings: Finding[] },
+  opts: SubcommandOutputOptions,
+): number {
+  const quiet = Boolean(opts.quiet || opts.json);
+  const notify = (msg: string) => (opts.json ? console.error(msg) : console.log(msg));
+
+  if (opts.json) {
+    for (const n of opts.notes ?? []) console.error(`note: ${n}`);
+    process.stdout.write(renderJson(result) + '\n');
+  }
+
+  if (opts.sarif) {
+    const sarifPath = path.resolve(
+      process.cwd(),
+      typeof opts.sarif === 'string' ? opts.sarif : 'mcp-vet.sarif',
+    );
+    try {
+      writeSarif(result, sarifPath);
+      if (!quiet) notify(`Wrote ${sarifPath}`);
+    } catch (err) {
+      console.error(`mcp-vet: failed to write SARIF: ${(err as Error).message}`);
+    }
+  }
+
+  const hasError = result.findings.some(
+    (f) => f.severity === 'ERROR' || f.severity === 'BREAKING' || f.severity === 'FATAL',
+  );
+  const hasAny = result.findings.length > 0;
+  if (opts.failOn === 'breaking') return hasError ? 1 : 0;
+  if (opts.failOn === 'any') return hasAny ? 1 : 0;
+  return 0;
 }
 
 function toPosix(p: string): string {

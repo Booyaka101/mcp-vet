@@ -29,6 +29,7 @@ import { applyFixes } from './autofix';
 import { emitConformanceFixtures } from './conformance';
 import { runProbeCli } from './probe-cli';
 import { runPluginCli } from './plugin-cli';
+import { runAuditCli } from './audit-cli';
 
 const CONF_VALUES: Confidence[] = ['high', 'medium', 'low'];
 const FAILON_VALUES: FailOn[] = ['breaking', 'any', 'none'];
@@ -106,11 +107,23 @@ if (process.argv[2] === 'plugin') {
   process.exit(runPluginCli(process.argv.slice(3)));
 }
 
-// `mcp-vet probe [options] <url | command...>` — connect to a RUNNING server and
-// vet its wire behavior (JSON Schema dialect, stateless-protocol readiness,
-// server/discover, resource error code). `run` is an alias for `probe`.
-// Async, so the scan pipeline only runs in the else-branch.
-if (process.argv[2] === 'probe' || process.argv[2] === 'run') {
+// `mcp-vet audit [options]` — audit AI-client MCP configs offline for
+// insecure URLs and plaintext secret literals; with `--probe`, launch/connect
+// to configured servers for tools/list inspection, cross-server tool shadowing
+// correlation, and SHA-256 tool pinning (`--pin` / `--verify-pins`).
+if (process.argv[2] === 'audit') {
+  runAuditCli(process.argv.slice(3)).then(
+    (code) => {
+      process.exitCode = code;
+      setTimeout(() => process.exit(code), 2000).unref();
+    },
+    (err) => fail((err as Error).message),
+  );
+} else if (process.argv[2] === 'probe' || process.argv[2] === 'run') {
+  // `mcp-vet probe [options] <url | command...>` — connect to a RUNNING server and
+  // vet its wire behavior (JSON Schema dialect, stateless-protocol readiness,
+  // server/discover, resource error code). `run` is an alias for `probe`.
+  // Async, so the scan pipeline only runs in the else-branch.
   runProbeCli(process.argv.slice(3)).then(
     (code) => {
       // Calling process.exit() the moment the probe resolves tears the process
@@ -187,6 +200,10 @@ function scanMain(): void {
         '                                 1.0.0 schemas (offline), single-token stdio commands, cwd containment,',
         '                                 reserved env names, remote URL security, the deprecated HTTP+SSE transport,',
         '                                 skills discovery layout + SKILL.md security (SEC_*), and 22 source rules',
+        '  audit [options]                audit AI-client MCP configurations (Claude Desktop, Cursor, Claude Code,',
+        '                                 VS Code, Windsurf, Gemini CLI) offline for insecure URLs and secret literals;',
+        '                                 add --probe for live tools/list inspection, cross-server tool shadowing',
+        '                                 correlation (SEC_CROSS_SERVER_SHADOWING), and SHA-256 pinning (--pin / --verify-pins)',
         '  fixtures [dir]                 write protocol-level conformance fixtures + CHECKLIST.md (default: ./mcp-vet-fixtures)',
         '  probe [options] <url|command>  connect to a RUNNING server and vet its wire behavior (alias: run)',
         '                                 (JSON Schema 2020-12 dialect, tool-metadata security checks SEC_*, and with',

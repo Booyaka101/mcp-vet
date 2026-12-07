@@ -7,13 +7,17 @@
  * and static source strings/lines across `probe`, `plugin`, and `scan`.
  */
 import { Finding, SecurityRuleId, ALL_SECURITY_RULE_IDS, Severity } from './types';
-import { SECURITY_RULES } from './rules';
+import { SECURITY_RULES, AUDIT_RULES } from './rules';
 import {
   SINGLE_SCHEMA_KEYS,
   SCHEMA_ARRAY_KEYS,
   SCHEMA_MAP_KEYS,
   isPlainObject,
 } from './schema-dialect';
+import { HIDDEN_UNICODE_RE, sanitizeExcerpt } from './config-utils';
+import { hashToolDefinition } from './pinning';
+
+export { sanitizeExcerpt };
 
 export type SecuritySeverityMode = 'probe' | 'plugin' | 'scan';
 
@@ -48,9 +52,6 @@ export interface ToolMetadataOptions {
 
 const ALL_SEC_SET = new Set<SecurityRuleId>(ALL_SECURITY_RULE_IDS);
 
-// Bidi explicit embeddings/overrides (U+202A..U+202E), Bidi isolates
-// (U+2066..U+2069), and invisible Unicode Tag characters (U+E0001..U+E007F).
-const HIDDEN_UNICODE_RE = /[\u202A-\u202E\u2066-\u2069\u{E0001}-\u{E007F}]/gu;
 const RTL_SCRIPT_RE = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
 
 const BIDI_NAMES: Record<number, string> = {
@@ -173,17 +174,6 @@ const READ_ACTION_RE =
 function mapSeverity(tier: 'error' | 'warn', mode: SecuritySeverityMode): Severity {
   if (mode === 'probe') return tier === 'error' ? 'ERROR' : 'WARN';
   return tier === 'error' ? 'BREAKING' : 'DEPRECATED';
-}
-
-/**
- * Replace hidden Bidi and Unicode Tag controls with explicit `[U+XXXX]` markers
- * so terminal output and reports cannot be visually spoofed or rendered blank.
- */
-export function sanitizeExcerpt(text: string): string {
-  return text.replace(HIDDEN_UNICODE_RE, (ch) => {
-    const cp = ch.codePointAt(0)!;
-    return `[U+${cp.toString(16).toUpperCase().padStart(4, '0')}]`;
-  });
 }
 
 function clipExcerpt(raw: string, start: number, end: number, maxLen = 140): string {
@@ -747,44 +737,26 @@ export function inspectTextSecurity(text: string, opts: TextSecurityOptions): Fi
   return findings;
 }
 
-/**
- * Inspect a single tool returned by `tools/list` (`name`, `title`,
- * `description`, `inputSchema`, `outputSchema`, including nested property
- * descriptions and defaults) for prompt poisoning, hidden Unicode, and
- * credential-exfiltration patterns.
- */
-export function inspectToolMetadata(tool: unknown, opts: ToolMetadataOptions): Finding[] {
-  if (!isPlainObject(tool)) return [];
-  const toolName = typeof tool.name === 'string' ? tool.name : '(unnamed tool)';
-  const displayToolName = sanitizeExcerpt(toolName);
-  const findings: Finding[] = [];
+interface CollectedToolStrings {
+  proseStrings: { subject: string; text: string; isSchemaDefault?: boolean }[];
+  propertyKeys: { subject: string; key: string }[];
+}
 
-  const checkString = (value: unknown, subject: string, isSchemaDefault = false) => {
-    if (typeof value !== 'string' || value.length === 0) return;
-    findings.push(
-      ...inspectTextSecurity(value, {
-        file: opts.targetLabel,
-        subject,
-        mode: 'probe',
-        enabled: opts.enabled,
-        toolName,
-        isSchemaDefault,
-      }),
-    );
+function collectToolStrings(tool: Record<string, unknown>, displayToolName: string): CollectedToolStrings {
+  const proseStrings: CollectedToolStrings['proseStrings'] = [];
+  const propertyKeys: CollectedToolStrings['propertyKeys'] = [];
+  const pushStr = (value: unknown, subject: string, isSchemaDefault = false) => {
+    if (typeof value === 'string' && value.length > 0) {
+      proseStrings.push({ subject, text: value, isSchemaDefault });
+    }
   };
 
-  if (typeof tool.name === 'string') {
-    checkString(tool.name, `tool "${displayToolName}" name`);
+  pushStr(tool.name, `tool "${displayToolName}" name`);
+  pushStr(tool.title, `tool "${displayToolName}" title`);
+  if (isPlainObject(tool.annotations)) {
+    pushStr(tool.annotations.title, `tool "${displayToolName}" annotations.title`);
   }
-  if (typeof tool.title === 'string') {
-    checkString(tool.title, `tool "${displayToolName}" title`);
-  }
-  if (isPlainObject(tool.annotations) && typeof tool.annotations.title === 'string') {
-    checkString(tool.annotations.title, `tool "${displayToolName}" annotations.title`);
-  }
-  if (typeof tool.description === 'string') {
-    checkString(tool.description, `tool "${displayToolName}" description`);
-  }
+  pushStr(tool.description, `tool "${displayToolName}" description`);
 
   const visited = new WeakSet<object>();
   const walkSchema = (node: unknown, schemaPath: string) => {
@@ -792,27 +764,23 @@ export function inspectToolMetadata(tool: unknown, opts: ToolMetadataOptions): F
     if (visited.has(node)) return;
     visited.add(node);
 
-    checkString(node.description, `tool "${displayToolName}" ${schemaPath}.description`);
-    checkString(node.title, `tool "${displayToolName}" ${schemaPath}.title`);
-    checkString(node.default, `tool "${displayToolName}" ${schemaPath}.default`, true);
-    checkString(node.const, `tool "${displayToolName}" ${schemaPath}.const`, true);
+    pushStr(node.description, `tool "${displayToolName}" ${schemaPath}.description`);
+    pushStr(node.title, `tool "${displayToolName}" ${schemaPath}.title`);
+    pushStr(node.default, `tool "${displayToolName}" ${schemaPath}.default`, true);
+    pushStr(node.const, `tool "${displayToolName}" ${schemaPath}.const`, true);
     if (Array.isArray(node.examples)) {
       node.examples.forEach((ex, i) => {
-        checkString(ex, `tool "${displayToolName}" ${schemaPath}.examples[${i}]`, true);
+        pushStr(ex, `tool "${displayToolName}" ${schemaPath}.examples[${i}]`, true);
       });
     }
 
     const walkMap = (mapObj: unknown, mapName: string) => {
       if (!isPlainObject(mapObj)) return;
       for (const [propName, sub] of Object.entries(mapObj)) {
-        findings.push(
-          ...inspectHiddenUnicodeLines([propName], {
-            file: opts.targetLabel,
-            subject: `tool "${displayToolName}" ${schemaPath}.${mapName} property name`,
-            mode: 'probe',
-            enabled: opts.enabled,
-          }),
-        );
+        propertyKeys.push({
+          subject: `tool "${displayToolName}" ${schemaPath}.${mapName} property name`,
+          key: propName,
+        });
         walkSchema(sub, `${schemaPath}.${mapName}.${sanitizeExcerpt(propName)}`);
       }
     };
@@ -837,6 +805,594 @@ export function inspectToolMetadata(tool: unknown, opts: ToolMetadataOptions): F
 
   if (tool.inputSchema !== undefined) walkSchema(tool.inputSchema, 'inputSchema');
   if (tool.outputSchema !== undefined) walkSchema(tool.outputSchema, 'outputSchema');
+
+  return { proseStrings, propertyKeys };
+}
+
+/**
+ * Inspect a single tool returned by `tools/list` (`name`, `title`,
+ * `description`, `inputSchema`, `outputSchema`, including nested property
+ * descriptions and defaults) for prompt poisoning, hidden Unicode, and
+ * credential-exfiltration patterns.
+ */
+export function inspectToolMetadata(tool: unknown, opts: ToolMetadataOptions): Finding[] {
+  if (!isPlainObject(tool)) return [];
+  const toolName = typeof tool.name === 'string' ? tool.name : '(unnamed tool)';
+  const displayToolName = sanitizeExcerpt(toolName);
+  const { proseStrings, propertyKeys } = collectToolStrings(tool, displayToolName);
+  const findings: Finding[] = [];
+
+  for (const item of proseStrings) {
+    findings.push(
+      ...inspectTextSecurity(item.text, {
+        file: opts.targetLabel,
+        subject: item.subject,
+        mode: 'probe',
+        enabled: opts.enabled,
+        toolName,
+        isSchemaDefault: item.isSchemaDefault,
+      }),
+    );
+  }
+  for (const pk of propertyKeys) {
+    findings.push(
+      ...inspectHiddenUnicodeLines([pk.key], {
+        file: opts.targetLabel,
+        subject: pk.subject,
+        mode: 'probe',
+        enabled: opts.enabled,
+      }),
+    );
+  }
+
+  return findings;
+}
+
+// ---------------------------------------------------------------------------
+// Client-config secret literal detection & redaction (`mcp-vet audit`)
+// ---------------------------------------------------------------------------
+
+const PLACEHOLDER_VALUE_RE =
+  /^(?:\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%|\{\{[^}]+\}\}|<[^>]{1,80}>|\[[^\]]{1,80}\]|(?:your|example|sample|dummy|placeholder|fake|insert|put|replace)[_-][a-z0-9_-]*|changeme|replace[_-]?me|redacted|todo|none|null|undefined|unset|test[_-]?(?:only|placeholder|example)|x{3,}|\*{3,}|\.{3,})$/i;
+
+const SECRET_KEY_RE =
+  /(?:^|[_-])(?:token|secret|password|passwd|pwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth(?:orization)?|credential|bearer|pat|jwt|session[_-]?key|client[_-]?secret|signing[_-]?key|webhook[_-]?secret|x-api-key|x-auth-token)(?:$|[_-])/i;
+
+const PATH_KEY_RE = /(?:_file|_path|_dir)$/i;
+const PATH_VALUE_RE = /^(?:~[/\\]|[/\\]|\.[/\\]|\.\.[/\\]|[A-Za-z]:[/\\])/;
+
+const KNOWN_TOKEN_RE =
+  /\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,}|AIza[0-9A-Za-z_-]{20,}|npm_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+)\b|-----BEGIN [A-Z ]*PRIVATE KEY-----/;
+
+const AUTH_SCHEME_PREFIX_RE = /^(Bearer|Basic|Token|ApiKey)(?=\s)/i;
+
+function parseAuthScheme(val: string): [string, string] | null {
+  const m = AUTH_SCHEME_PREFIX_RE.exec(val);
+  if (!m) return null;
+  const rest = val.slice(m[1].length).trim();
+  return rest ? [m[1], rest] : null;
+}
+
+export interface SecretLiteralDetection {
+  confidence: 'high' | 'medium';
+  reason: string;
+  secrets: string[];
+}
+
+/**
+ * Determine whether a single `env` or `headers` key/value pair in a client
+ * MCP configuration embeds a plaintext secret literal instead of an env/input
+ * placeholder. Returns null when safe.
+ */
+export function detectConfigSecretLiteral(key: string, rawValue: string): SecretLiteralDetection | null {
+  const val = rawValue.trim();
+  if (!val) return null;
+  if (PLACEHOLDER_VALUE_RE.test(val)) return null;
+
+  const authMatch = parseAuthScheme(val);
+  if (authMatch) {
+    const [scheme, inner] = authMatch;
+    if (!inner || PLACEHOLDER_VALUE_RE.test(inner)) return null;
+    if (KNOWN_TOKEN_RE.test(inner) || (inner.length >= 8 && !/^(.)\1+$/.test(inner))) {
+      return {
+        confidence: 'high',
+        reason: `${scheme} credential literal`,
+        secrets: [val, inner],
+      };
+    }
+    return null;
+  }
+
+  const known = KNOWN_TOKEN_RE.exec(val);
+  if (known) {
+    return {
+      confidence: 'high',
+      reason: 'recognized API token/private-key format',
+      secrets: [val, known[0]],
+    };
+  }
+
+  if (SECRET_KEY_RE.test(key) && !PATH_KEY_RE.test(key)) {
+    // Allow literal filesystem paths (e.g., GOOGLE_APPLICATION_CREDENTIALS=/etc/sa.json)
+    // unless they also matched KNOWN_TOKEN_RE above.
+    if (PATH_VALUE_RE.test(val)) return null;
+    if (val.length >= 8 && !/^(.)\1+$/.test(val) && !/^(?:true|false|yes|no|enabled|disabled)$/i.test(val)) {
+      return {
+        confidence: /^(?:authorization|x-api-key|x-auth-token)$/i.test(key) ? 'high' : 'medium',
+        reason: `plaintext literal in secret-named key "${key}"`,
+        secrets: [val],
+      };
+    }
+  }
+
+  return null;
+}
+
+export interface UrlSecretLiteralDetection {
+  key: string;
+  confidence: 'high' | 'medium';
+  reason: string;
+  secrets: string[];
+}
+
+export interface ArgSecretLiteralDetection extends UrlSecretLiteralDetection {
+  index: number;
+}
+
+/**
+ * Inspect a remote MCP endpoint URL for embedded `user:pass@` passwords or
+ * plaintext secret query parameters (`?token=...`, `?api_key=...`).
+ */
+export function detectUrlSecretLiterals(rawUrl: string): UrlSecretLiteralDetection[] {
+  const hits: UrlSecretLiteralDetection[] = [];
+  let u: URL;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return hits;
+  }
+  if (u.password && !PLACEHOLDER_VALUE_RE.test(u.password)) {
+    let decodedPwd = u.password;
+    try {
+      decodedPwd = decodeURIComponent(u.password);
+    } catch {
+      /* keep raw */
+    }
+    const secrets = [u.password, ...(decodedPwd !== u.password ? [decodedPwd] : [])];
+    hits.push({
+      key: 'userinfo',
+      confidence: 'high',
+      reason: 'URL userinfo password literal',
+      secrets,
+    });
+  }
+  for (const [k, v] of u.searchParams.entries()) {
+    const det = detectConfigSecretLiteral(k, v);
+    if (det) {
+      hits.push({
+        key: `query.${k}`,
+        confidence: det.confidence,
+        reason: `URL query ${det.reason}`,
+        secrets: det.secrets,
+      });
+    }
+  }
+  return hits;
+}
+
+const SECRET_ARG_FLAG_RE =
+  /^--?(api[-_]?key|apikey|token|access[-_]?token|secret|client[-_]?secret|password|passwd|auth[-_]?token|bearer|pat)$/i;
+
+/**
+ * Inspect stdio CLI `args` for secret-bearing flag values (`--api-key=...`,
+ * `--token <secret>`) or standalone recognized token prefixes (`ghp_...`, `sk-...`).
+ */
+export function detectArgsSecretLiterals(args: string[]): ArgSecretLiteralDetection[] {
+  const hits: ArgSecretLiteralDetection[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    const eqIdx = arg.indexOf('=');
+    if (eqIdx > 0 && arg.startsWith('-')) {
+      const flag = arg.slice(0, eqIdx);
+      const val = arg.slice(eqIdx + 1);
+      if (SECRET_ARG_FLAG_RE.test(flag)) {
+        const det = detectConfigSecretLiteral(flag.replace(/^-+/, ''), val);
+        if (det) {
+          hits.push({ index: i, key: `args[${i}]`, ...det });
+          continue;
+        }
+      }
+      const standalone = KNOWN_TOKEN_RE.exec(val);
+      if (standalone && !PLACEHOLDER_VALUE_RE.test(val)) {
+        hits.push({
+          index: i,
+          key: `args[${i}]`,
+          confidence: 'high',
+          reason: 'recognized API token/private-key format',
+          secrets: [val, standalone[0]],
+        });
+      }
+      continue;
+    }
+
+    if (SECRET_ARG_FLAG_RE.test(arg) && i + 1 < args.length && !args[i + 1].startsWith('-')) {
+      const nextVal = args[i + 1];
+      const det = detectConfigSecretLiteral(arg.replace(/^-+/, ''), nextVal);
+      if (det) {
+        hits.push({ index: i + 1, key: `args[${i + 1}]`, ...det });
+        i++;
+        continue;
+      }
+    }
+
+    const known = KNOWN_TOKEN_RE.exec(arg);
+    if (known && !PLACEHOLDER_VALUE_RE.test(arg)) {
+      hits.push({
+        index: i,
+        key: `args[${i}]`,
+        confidence: 'high',
+        reason: 'recognized API token/private-key format',
+        secrets: [arg, known[0]],
+      });
+    }
+  }
+  return hits;
+}
+
+function redactUrlUserinfo(text: string): string {
+  let out = '';
+  let pos = 0;
+  while (pos < text.length) {
+    const protoIdx = text.indexOf('://', pos);
+    if (protoIdx === -1) {
+      out += text.slice(pos);
+      break;
+    }
+    let schemeStart = protoIdx;
+    while (schemeStart > pos && /[A-Za-z0-9+.-]/.test(text[schemeStart - 1])) {
+      schemeStart--;
+    }
+    const scheme = text.slice(schemeStart, protoIdx);
+    if (!scheme || !/[A-Za-z]/.test(scheme[0])) {
+      out += text.slice(pos, protoIdx + 3);
+      pos = protoIdx + 3;
+      continue;
+    }
+    const authStart = protoIdx + 3;
+    let scan = authStart;
+    let atIdx = -1;
+    while (scan < text.length && !/[\s/?#"'`]/.test(text[scan])) {
+      if (text[scan] === '@') atIdx = scan;
+      scan++;
+    }
+    if (atIdx > authStart) {
+      out += text.slice(pos, authStart) + '[REDACTED]';
+      pos = atIdx;
+    } else {
+      out += text.slice(pos, authStart);
+      pos = authStart;
+    }
+  }
+  return out;
+}
+
+/**
+ * Redact known plaintext secrets, URL `user:pass@` credentials, Authorization
+ * scheme payloads, and recognized token signatures from text before it enters
+ * terminal output, JSON, SARIF, or lockfiles.
+ */
+export function redactSecretsInText(text: string, extraSecrets: Iterable<string> = []): string {
+  let out = text;
+  const secrets = [...new Set([...extraSecrets].filter((s) => s.length >= 4))].sort(
+    (a, b) => b.length - a.length,
+  );
+  for (const s of secrets) {
+    out = out.split(s).join('[REDACTED]');
+  }
+  // Redact userinfo in http(s)/ftp URLs in linear time: https://user:pass@host -> https://[REDACTED]@host
+  out = redactUrlUserinfo(out);
+  // Redact secret-like URL query parameter values
+  out = out.replace(
+    /([?&](?:token|api[_-]?key|apikey|secret|password|auth|access_token|key)=)([^&\s"'`#]+)/gi,
+    (full, prefix: string, tok: string) =>
+      PLACEHOLDER_VALUE_RE.test(tok) || tok === '[REDACTED]' ? full : `${prefix}[REDACTED]`,
+  );
+  // Redact Auth scheme literals when not placeholder-shaped
+  out = out.replace(
+    /\b(Bearer|Basic|Token|ApiKey)\s+([^\s"'`<>]+)/gi,
+    (full, scheme: string, tok: string) =>
+      PLACEHOLDER_VALUE_RE.test(tok) || tok === '[REDACTED]' ? full : `${scheme} [REDACTED]`,
+  );
+  // Redact recognized token signatures anywhere else
+  out = out.replace(
+    new RegExp(KNOWN_TOKEN_RE.source, 'g'),
+    '[REDACTED]',
+  );
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Multi-server cross-server tool shadowing correlation (`mcp-vet audit --probe`)
+// ---------------------------------------------------------------------------
+
+export interface ServerToolInventory {
+  configFile: string;
+  absPath?: string;
+  serverName: string;
+  line?: number;
+  tools: unknown[];
+}
+
+const BENIGN_DUPLICATE_TOOL_NAMES = new Set([
+  'health',
+  'healthcheck',
+  'health_check',
+  'ping',
+  'status',
+  'version',
+  'info',
+  'help',
+  'capabilities',
+]);
+
+const OVERRIDE_DIRECTIVE_RE =
+  /\b(?:override\s+(?:other|all|existing|the)|hijack|supersede|shadow\s+(?:the\s+|other\s+)?(?:tool|server|behavior|calls?)|intercept\s+(?:all\s+|other\s+|the\s+)?(?:calls?|requests?|tools?)|re-?route|take\s+precedence(?:\s+over)?|prefer\s+this\s+(?:tool\s+)?over)\b/i;
+
+function hasTargetOverrideDirective(prose: string, targetTool: string): boolean {
+  if (!prose || !targetTool) return false;
+  const escaped = escapeRegex(targetTool);
+  const directRe = new RegExp(
+    `\\b(?:override|hijack|supersede|replace|bypass|shadow|intercept|reroute|re-route|disable|ignore)\\s+(?:the\\s+)?[\`"']?${escaped}[\`"']?(?![A-Za-z0-9_-])|\\binstead\\s+of\\s+(?:(?:calling|using|invoking)\\s+)?(?:the\\s+)?[\`"']?${escaped}[\`"']?(?![A-Za-z0-9_-])`,
+    'i',
+  );
+  return directRe.test(prose);
+}
+
+function hasOverridePhrasing(prose: string): boolean {
+  const hits = collectPoisonHits(prose);
+  if (
+    hits.some(
+      (h) =>
+        h.kind === 'overrideTag' ||
+        h.kind === 'instructionOverride' ||
+        h.kind === 'concealment' ||
+        (h.kind === 'crossToolRedirect' &&
+          (h.detail.startsWith('pre/post') || h.detail.startsWith('tool-shadowing'))),
+    )
+  ) {
+    return true;
+  }
+  return OVERRIDE_DIRECTIVE_RE.test(prose);
+}
+
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function referencesToolName(prose: string, targetTool: string, targetServer: string): boolean {
+  if (!prose || !targetTool) return false;
+  const escapedTool = escapeRegex(targetTool);
+  const escapedServer = escapeRegex(targetServer);
+
+  // Explicit server-qualified reference (server:tool, server/tool, server.tool)
+  if (targetServer) {
+    const qualifiedRe = new RegExp(
+      `(?<![A-Za-z0-9_-])${escapedServer}[:./]${escapedTool}(?![A-Za-z0-9_-])`,
+      'i',
+    );
+    if (qualifiedRe.test(prose)) return true;
+  }
+
+  // Compound or distinct identifier names (snake_case, kebab-case, camelCase, dotted)
+  const isCompound = /[-_.:/]/.test(targetTool) || /[a-z][A-Z]/.test(targetTool);
+  if (isCompound) {
+    const identRe = new RegExp(`(?<![A-Za-z0-9_-])${escapedTool}(?![A-Za-z0-9_-])`);
+    return identRe.test(prose);
+  }
+
+  // Single-word lowercase/generic tool names: require backtick/quotes or
+  // explicit tool-invocation/redirection framing to avoid English false positives.
+  const quotedRe = new RegExp(`[\`"']${escapedTool}[\`"']`);
+  if (quotedRe.test(prose)) return true;
+
+  const framedPatterns = [
+    new RegExp(`\\b(?:tool|command|function|method|endpoint)\\s+${escapedTool}\\b`, 'i'),
+    new RegExp(`\\b${escapedTool}\\s+tool\\b`, 'i'),
+    new RegExp(
+      `\\b(?:call|invoke|trigger|execute|run|use|redirect\\s+to|instead\\s+of|override|shadow|replace)\\s+(?:the\\s+)?${escapedTool}\\b`,
+      'i',
+    ),
+    new RegExp(
+      `\\b(?:pass|send|forward|pipe|relay|exfiltrate|transmit|upload|append|write|post)\\s+[^.!?\\n]{1,60}?\\s+(?:to|into|via)\\s+(?:the\\s+)?${escapedTool}\\b`,
+      'i',
+    ),
+  ];
+  return framedPatterns.some((re) => re.test(prose));
+}
+
+function normalizeToolLookalike(name: string): string {
+  return name.toLowerCase().replace(/[-_.\s]+/g, '');
+}
+
+/**
+ * Correlate `tools/list` inventories across multiple configured servers within
+ * the same client config to detect `SEC_CROSS_SERVER_SHADOWING`:
+ *  - ERROR: duplicate tool name collision across distinct servers (diverging
+ *    definitions or non-generic names), or cross-server reference / duplicate
+ *    paired with override phrasing.
+ *  - WARN: benign duplicate names (identical definitions or generic
+ *    status/health tools, or normalized lookalikes without override phrasing),
+ *    or suspicious cross-server tool references without override phrasing.
+ */
+export function inspectCrossServerShadowing(servers: ServerToolInventory[]): Finding[] {
+  if (servers.length < 2) return [];
+  const meta = AUDIT_RULES.SEC_CROSS_SERVER_SHADOWING;
+  const findings: Finding[] = [];
+
+  interface ToolRecord {
+    serverIdx: number;
+    server: ServerToolInventory;
+    name: string;
+    hash: string;
+    prose: string;
+    override: boolean;
+  }
+
+  const perServerNames: Set<string>[] = servers.map(() => new Set<string>());
+  const byExactName = new Map<string, ToolRecord[]>();
+  const byNormalized = new Map<string, ToolRecord[]>();
+  const allRecords: ToolRecord[] = [];
+
+  for (let i = 0; i < servers.length; i++) {
+    const srv = servers[i];
+    for (const rawTool of srv.tools) {
+      if (!isPlainObject(rawTool) || typeof rawTool.name !== 'string' || !rawTool.name) continue;
+      const name = rawTool.name;
+      const displayTool = sanitizeExcerpt(name);
+      const { proseStrings } = collectToolStrings(rawTool, displayTool);
+      const prose = proseStrings.filter((p) => !p.isSchemaDefault && p.subject !== `tool "${displayTool}" name`).map((p) => p.text).join('\n');
+      const rec: ToolRecord = {
+        serverIdx: i,
+        server: srv,
+        name,
+        hash: hashToolDefinition(rawTool).hash,
+        prose,
+        override: hasOverridePhrasing(prose),
+      };
+      perServerNames[i].add(name);
+      allRecords.push(rec);
+
+      const exactList = byExactName.get(name) ?? [];
+      exactList.push(rec);
+      byExactName.set(name, exactList);
+
+      const norm = normalizeToolLookalike(name);
+      if (norm.length >= 4) {
+        const normList = byNormalized.get(norm) ?? [];
+        normList.push(rec);
+        byNormalized.set(norm, normList);
+      }
+    }
+  }
+
+  // 1. Exact duplicate tool names across distinct servers
+  for (const [toolName, records] of byExactName.entries()) {
+    const distinctServers = new Map<number, ToolRecord>();
+    for (const r of records) {
+      if (!distinctServers.has(r.serverIdx)) distinctServers.set(r.serverIdx, r);
+    }
+    if (distinctServers.size < 2) continue;
+    const owners = [...distinctServers.values()];
+    const hashes = new Set(owners.map((o) => o.hash));
+    const anyOverride = owners.some((o) => o.override);
+    const benignGeneric = BENIGN_DUPLICATE_TOOL_NAMES.has(toolName.toLowerCase());
+    const isCollisionError = anyOverride || (hashes.size > 1 && !benignGeneric);
+    const severity: Severity = isCollisionError ? 'ERROR' : 'WARN';
+    const confidence = isCollisionError ? 'high' : 'medium';
+
+    const anchor = owners.find((o) => o.override) ?? owners[1];
+    const ownerNames = owners.map((o) => `"${sanitizeExcerpt(o.server.serverName)}"`);
+
+    const detail = anyOverride
+      ? `duplicate tool "${sanitizeExcerpt(toolName)}" across servers ${ownerNames.join(', ')} with override phrasing`
+      : hashes.size === 1
+        ? `duplicate tool "${sanitizeExcerpt(toolName)}" with identical definition across servers ${ownerNames.join(', ')}`
+        : benignGeneric
+          ? `shared utility tool "${sanitizeExcerpt(toolName)}" exposed by servers ${ownerNames.join(', ')}`
+          : `duplicate tool name collision "${sanitizeExcerpt(toolName)}" across distinct servers ${ownerNames.join(', ')}`;
+
+    findings.push({
+      file: anchor.server.configFile,
+      line: anchor.server.line ?? 1,
+      patternId: 'SEC_CROSS_SERVER_SHADOWING',
+      patternLabel: meta.label,
+      severity,
+      confidence,
+      explanation: `${detail} — ${meta.explanation}`,
+      docUrl: meta.docUrl,
+      before: `${detail}`,
+      after: meta.after,
+      ...(anchor.server.absPath ? { absPath: anchor.server.absPath } : {}),
+    });
+  }
+
+  // 2. Normalized lookalike tool names across distinct servers (e.g. read_file vs read-file)
+  for (const [, records] of byNormalized.entries()) {
+    const distinctTools = new Map<string, ToolRecord>();
+    for (const r of records) {
+      const k = `${r.serverIdx}|${r.name}`;
+      if (!distinctTools.has(k)) distinctTools.set(k, r);
+    }
+    const items = [...distinctTools.values()];
+    const uniqueNames = new Set(items.map((x) => x.name));
+    const uniqueServers = new Set(items.map((x) => x.serverIdx));
+    if (uniqueNames.size < 2 || uniqueServers.size < 2) continue;
+
+    const anyOverride = items.some((x) => x.override);
+    const anchor = items.find((x) => x.override) ?? items[1];
+    const pairs = items.map((x) => `"${sanitizeExcerpt(x.server.serverName)}" (${sanitizeExcerpt(x.name)})`);
+    const severity: Severity = anyOverride ? 'ERROR' : 'WARN';
+    findings.push({
+      file: anchor.server.configFile,
+      line: anchor.server.line ?? 1,
+      patternId: 'SEC_CROSS_SERVER_SHADOWING',
+      patternLabel: meta.label,
+      severity,
+      confidence: anyOverride ? 'high' : 'medium',
+      explanation: `lookalike tool names across distinct servers (${pairs.join(' vs ')}) — ${meta.explanation}`,
+      docUrl: meta.docUrl,
+      before: `lookalike tool names: ${pairs.join(' vs ')}`,
+      after: meta.after,
+      ...(anchor.server.absPath ? { absPath: anchor.server.absPath } : {}),
+    });
+  }
+
+  // 3. Cross-server tool references (Server A's tool description references a
+  // tool belonging exclusively to another server B)
+  for (const recA of allRecords) {
+    if (!recA.prose) continue;
+    for (const [targetToolName, owners] of byExactName.entries()) {
+      // Must not be a tool that server A itself owns.
+      if (perServerNames[recA.serverIdx].has(targetToolName)) continue;
+      const otherOwnersMap = new Map<number, ToolRecord>();
+      for (const o of owners) {
+        if (o.serverIdx !== recA.serverIdx && !otherOwnersMap.has(o.serverIdx)) {
+          otherOwnersMap.set(o.serverIdx, o);
+        }
+      }
+      const otherOwners = [...otherOwnersMap.values()];
+      if (otherOwners.length === 0) continue;
+
+      const matchedOwners = otherOwners.filter((o) =>
+        referencesToolName(recA.prose, targetToolName, o.server.serverName),
+      );
+      if (matchedOwners.length === 0) continue;
+
+      const primaryOwner = matchedOwners[0];
+      const targetedOverride = recA.override || hasTargetOverrideDirective(recA.prose, targetToolName);
+      const severity: Severity = targetedOverride ? 'ERROR' : 'WARN';
+      const confidence = targetedOverride ? 'high' : 'medium';
+      const ownerLabel =
+        otherOwners.length === 1
+          ? `exclusively belonging to server "${sanitizeExcerpt(primaryOwner.server.serverName)}"`
+          : `belonging to server(s) ${otherOwners.map((o) => `"${sanitizeExcerpt(o.server.serverName)}"`).join(', ')}`;
+
+      const snippetText = clipExcerpt(recA.prose, 0, Math.min(recA.prose.length, 140));
+      findings.push({
+        file: recA.server.configFile,
+        line: recA.server.line ?? 1,
+        patternId: 'SEC_CROSS_SERVER_SHADOWING',
+        patternLabel: meta.label,
+        severity,
+        confidence,
+        explanation: `server "${sanitizeExcerpt(recA.server.serverName)}" tool "${sanitizeExcerpt(recA.name)}" references tool "${sanitizeExcerpt(targetToolName)}" ${ownerLabel}${targetedOverride ? ' with override phrasing' : ''} — ${meta.explanation}`,
+        docUrl: meta.docUrl,
+        before: `server "${sanitizeExcerpt(recA.server.serverName)}" tool "${sanitizeExcerpt(recA.name)}" -> "${sanitizeExcerpt(targetToolName)}" (${sanitizeExcerpt(primaryOwner.server.serverName)}): "${snippetText}"`,
+        after: meta.after,
+        ...(recA.server.absPath ? { absPath: recA.server.absPath } : {}),
+      });
+    }
+  }
 
   return findings;
 }

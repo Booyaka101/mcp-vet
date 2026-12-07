@@ -551,9 +551,9 @@ test('credentials keyed by the ISSUER stay clean; a bare-constant key fires (TS 
 test('no rule docUrl points at the /draft/ specification tree (dated permalinks only)', () => {
   // Every registry, not just the protocol rules: a /draft/ URL silently drifts
   // at the next revision whichever group cites it.
-  const { RULES, RUNTIME_RULES, PLUGIN_RULES, PY_SDK_RULES, TS_SDK_RULES, SECURITY_RULES } = require('../dist/rules.js');
+  const { RULES, RUNTIME_RULES, PLUGIN_RULES, PY_SDK_RULES, TS_SDK_RULES, SECURITY_RULES, AUDIT_RULES } = require('../dist/rules.js');
   const { SPEC_URL, CHANGELOG_URL, DEPRECATED_REGISTRY_URL } = require('../dist/constants.js');
-  for (const registry of [RULES, RUNTIME_RULES, PLUGIN_RULES, PY_SDK_RULES, TS_SDK_RULES, SECURITY_RULES]) {
+  for (const registry of [RULES, RUNTIME_RULES, PLUGIN_RULES, PY_SDK_RULES, TS_SDK_RULES, SECURITY_RULES, AUDIT_RULES]) {
     for (const [id, r] of Object.entries(registry)) {
       const url = r.docUrl ?? SPEC_URL;
       assert.ok(!url.includes('/draft/'), `${id} cites a /draft/ URL: ${url}`);

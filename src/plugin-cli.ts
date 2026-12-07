@@ -10,10 +10,9 @@
  * TOLERATED (spec §5.2/§8.1 report-and-continue conditions), DEPRECATED and
  * INFO exit 0.
  */
-import * as path from 'node:path';
 import { Command } from 'commander';
 import { vetPlugin, PluginVetError } from './inputs/plugin';
-import { reportPluginTerminal, renderJson, writeSarif } from './reporters';
+import { reportPluginTerminal, emitSubcommandOutput } from './reporters';
 import { FailOn } from './config';
 
 const FAILON_VALUES: FailOn[] = ['breaking', 'any', 'none'];
@@ -76,34 +75,13 @@ export function runPluginCli(argv: string[]): number {
     throw err;
   }
 
-  const quiet = opts.quiet || opts.json;
-  const notify = (msg: string) => (opts.json ? console.error(msg) : console.log(msg));
-
+  const quiet = Boolean(opts.quiet || opts.json);
   if (!quiet) reportPluginTerminal(result, { color: opts.color });
-  if (opts.json) {
-    // Unscannable-by-design reasons still surface in --json mode (stderr).
-    for (const n of result.notes) console.error(`note: ${n}`);
-    process.stdout.write(renderJson(result) + '\n');
-  }
-
-  if (opts.sarif) {
-    const sarifPath = path.resolve(
-      process.cwd(),
-      typeof opts.sarif === 'string' ? opts.sarif : 'mcp-vet.sarif',
-    );
-    try {
-      writeSarif(result, sarifPath);
-      if (!quiet) notify(`Wrote ${sarifPath}`);
-    } catch (err) {
-      console.error(`mcp-vet: failed to write SARIF: ${(err as Error).message}`);
-    }
-  }
-
-  const hasBreaking = result.findings.some(
-    (f) => f.severity === 'BREAKING' || f.severity === 'ERROR' || f.severity === 'FATAL',
-  );
-  const hasAny = result.findings.length > 0;
-  if (failOn === 'breaking') return hasBreaking ? 1 : 0;
-  if (failOn === 'any') return hasAny ? 1 : 0;
-  return 0;
+  return emitSubcommandOutput(result, {
+    failOn,
+    json: opts.json,
+    sarif: opts.sarif,
+    quiet: opts.quiet,
+    notes: result.notes,
+  });
 }

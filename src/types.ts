@@ -252,14 +252,32 @@ export const ALL_SECURITY_RULE_IDS: SecurityRuleId[] = [
   'SEC_SENSITIVE_PATH_EXFIL',
 ];
 
-/** Any violation id — static pattern, runtime probe category, plugin rule, SDK migration rule, or security rule. */
+/**
+ * Client-configuration, cross-server shadowing, and SHA-256 tool-pinning rules
+ * (`mcp-vet audit`, added in 0.17.0 — 100% deterministic, zero LLM calls).
+ */
+export type AuditRuleId =
+  | 'SEC_CLIENT_INSECURE_URL'
+  | 'SEC_CLIENT_SECRET_LITERAL'
+  | 'SEC_CROSS_SERVER_SHADOWING'
+  | 'SEC_TOOL_PIN_MISMATCH';
+
+export const ALL_AUDIT_RULE_IDS: AuditRuleId[] = [
+  'SEC_CLIENT_INSECURE_URL',
+  'SEC_CLIENT_SECRET_LITERAL',
+  'SEC_CROSS_SERVER_SHADOWING',
+  'SEC_TOOL_PIN_MISMATCH',
+];
+
+/** Any violation id — static pattern, runtime probe category, plugin rule, SDK migration rule, security rule, or client audit rule. */
 export type ViolationId =
   | PatternId
   | RuntimeRuleId
   | PluginRuleId
   | PySdkRuleId
   | TsSdkRuleId
-  | SecurityRuleId;
+  | SecurityRuleId
+  | AuditRuleId;
 
 /**
  * A normalized syntactic token emitted by a language analyzer. Every analyzer

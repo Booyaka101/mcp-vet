@@ -8,11 +8,10 @@
  *   anything else      a command to spawn as a stdio MCP server
  *                      (a lone .js/.mjs/.cjs file is run with the current Node)
  */
-import * as path from 'node:path';
 import { Command } from 'commander';
 import { SPEC_VERSIONS, SpecVersion } from './types';
 import { probeServer, ProbeError, ProbeTarget } from './probe';
-import { reportProbeTerminal, renderJson, writeSarif } from './reporters';
+import { reportProbeTerminal, emitSubcommandOutput } from './reporters';
 import { FailOn } from './config';
 
 const FAILON_VALUES: FailOn[] = ['breaking', 'any', 'none'];
@@ -115,30 +114,12 @@ export async function runProbeCli(argv: string[]): Promise<number> {
     throw err;
   }
 
-  const quiet = opts.quiet || opts.json;
-  const notify = (msg: string) => (opts.json ? console.error(msg) : console.log(msg));
-
+  const quiet = Boolean(opts.quiet || opts.json);
   if (!quiet) reportProbeTerminal(result, { color: opts.color });
-  if (opts.json) process.stdout.write(renderJson(result) + '\n');
-
-  if (opts.sarif) {
-    const sarifPath = path.resolve(
-      process.cwd(),
-      typeof opts.sarif === 'string' ? opts.sarif : 'mcp-vet.sarif',
-    );
-    try {
-      writeSarif(result, sarifPath);
-      if (!quiet) notify(`Wrote ${sarifPath}`);
-    } catch (err) {
-      console.error(`mcp-vet: failed to write SARIF: ${(err as Error).message}`);
-    }
-  }
-
-  const hasError = result.findings.some(
-    (f) => f.severity === 'ERROR' || f.severity === 'BREAKING',
-  );
-  const hasAny = result.findings.length > 0;
-  if (failOn === 'breaking') return hasError ? 1 : 0;
-  if (failOn === 'any') return hasAny ? 1 : 0;
-  return 0;
+  return emitSubcommandOutput(result, {
+    failOn,
+    json: opts.json,
+    sarif: opts.sarif,
+    quiet: opts.quiet,
+  });
 }
