@@ -4,6 +4,18 @@ All notable changes to `mcp-vet` are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.2]
+
+### Fixed
+
+- Stop sending `Mcp-Name: tools/list` on `tools/list` in `mcp-vet probe --spec 2026-07-28` Check 3 (`required-headers`), preventing strict `2026-07-28` servers from rejecting the probe with `-32020`.
+- Send `MCP-Protocol-Version` on `2026-07-28` Streamable HTTP requests (`2026-07-28` normally, `2099-01-01` in Check 9) so strict servers match headers against `_meta['io.modelcontextprotocol/protocolVersion']`.
+- Update stale `thirteen`-check count references to `fourteen` in `src/cli.ts`, `src/probe-cli.ts`, and `README.md`.
+
+### Added
+
+- `header-mismatch-accepted` (`WARN`) runtime rule in `probe --spec 2026-07-28` Check 3: sends a second `tools/list` with `Mcp-Method: prompts/list`, warning when accepted, emitting `legacy-error-code-renumbered` on pre-final `-32001`, passing on `-32020` / HTTP `400` / header-mismatch errors, and reporting unrelated RPC errors (such as `-32601`) as inconclusive.
+
 ## [0.17.1]
 
 ### Security
