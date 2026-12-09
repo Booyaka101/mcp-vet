@@ -8,6 +8,7 @@ import {
   ALL_PY_SDK_RULE_IDS,
   ALL_TS_SDK_RULE_IDS,
   ALL_SECURITY_RULE_IDS,
+  ALL_APP_RULE_IDS,
   RuntimeRuleId,
   PluginRuleId,
   PySdkRuleId,
@@ -20,6 +21,7 @@ import {
   TS_SDK_RULES,
   SECURITY_RULES,
   AUDIT_RULES,
+  APP_RULES,
 } from './rules';
 import { ScanResult } from './scanner';
 import type { ProbeResult } from './probe';
@@ -29,6 +31,7 @@ import {
   SPEC_URL,
   SPEC_DATE,
   SECURITY_BEST_PRACTICES_URL,
+  EXT_APPS_SPEC_URL,
   MANUAL_REVIEW,
   getVersion,
   PY_SDK_MIGRATION_URL,
@@ -83,6 +86,8 @@ const SDK_GROUPS: {
 const isSdkFinding = (f: Finding): boolean => SDK_GROUPS.some((g) => f.patternId in g.registry);
 const isSecurityFinding = (f: Finding): boolean =>
   f.patternId in SECURITY_RULES || f.patternId in AUDIT_RULES;
+const isAppFinding = (f: Finding): boolean =>
+  f.patternId in APP_RULES || f.patternId.startsWith('app-');
 
 /**
  * "22 spec rules, 0 breaking; 12 Python SDK rules, 2 advisory" — one clause per
@@ -92,7 +97,7 @@ const isSecurityFinding = (f: Finding): boolean =>
 function sdkSummaryLine(result: ScanResult): string {
   const { findings } = result;
   const breaking = findings.filter(
-    (f) => !isSdkFinding(f) && !isSecurityFinding(f) && f.severity === 'BREAKING',
+    (f) => !isSdkFinding(f) && !isSecurityFinding(f) && !isAppFinding(f) && f.severity === 'BREAKING',
   ).length;
   const clauses = [`${ALL_PATTERN_IDS.length} spec rules, ${breaking} breaking`];
   for (const g of SDK_GROUPS) {
@@ -106,6 +111,14 @@ function sdkSummaryLine(result: ScanResult): string {
     const secAdvisory = secFindings.length - secBreaking;
     clauses.push(
       `${ALL_SECURITY_RULE_IDS.length} security rules, ${secBreaking} breaking, ${secAdvisory} advisory`,
+    );
+  }
+  const appFindings = findings.filter(isAppFinding);
+  if (appFindings.length > 0) {
+    const appBreaking = appFindings.filter((f) => f.severity === 'BREAKING').length;
+    const appAdvisory = appFindings.length - appBreaking;
+    clauses.push(
+      `${ALL_APP_RULE_IDS.length} MCP App rules, ${appBreaking} breaking, ${appAdvisory} advisory`,
     );
   }
   return clauses.join('; ');
@@ -212,10 +225,10 @@ export function reportTerminal(result: ScanResult, opts: TerminalOptions = {}): 
     result.suppressedCount > 0 ? c.gray(` (${result.suppressedCount} suppressed)`) : '';
   console.log((breaking > 0 ? c.red.bold(summary) : c.yellow.bold(summary)) + suppressed);
   printSdkStatus(result, c);
-  const see = findings.some(isSecurityFinding)
-    ? `See ${SPEC_URL} and ${SECURITY_BEST_PRACTICES_URL}`
-    : `See ${SPEC_URL}`;
-  console.log(c.gray(see));
+  const seeUrls = [SPEC_URL];
+  if (findings.some(isSecurityFinding)) seeUrls.push(SECURITY_BEST_PRACTICES_URL);
+  if (findings.some(isAppFinding)) seeUrls.push(EXT_APPS_SPEC_URL);
+  console.log(c.gray(`See ${seeUrls.join(' and ')}`));
   printManualReview(c);
 }
 
@@ -379,6 +392,7 @@ export function renderSarif(result: Pick<ScanResult, 'findings'>): string {
   pushFiredRules(TS_SDK_RULES);
   pushFiredRules(SECURITY_RULES);
   pushFiredRules(AUDIT_RULES);
+  pushFiredRules(APP_RULES);
 
   const results = result.findings.map((f) => {
     // Prefer a cwd-relative posix uri; if the file lives outside cwd (relative
@@ -478,10 +492,10 @@ export function reportProbeTerminal(result: ProbeResult, opts: TerminalOptions =
   const warns = findings.length - errors;
   const summary = `${findings.length} violation(s): ${errors} ERROR, ${warns} WARN`;
   console.log(errors > 0 ? c.red.bold(summary) : c.yellow.bold(summary));
-  const see = findings.some(isSecurityFinding)
-    ? `See ${SPEC_URL} and ${SECURITY_BEST_PRACTICES_URL}`
-    : `See ${SPEC_URL}`;
-  console.log(c.gray(see));
+  const seeUrls = [SPEC_URL];
+  if (findings.some(isSecurityFinding)) seeUrls.push(SECURITY_BEST_PRACTICES_URL);
+  if (findings.some(isAppFinding)) seeUrls.push(EXT_APPS_SPEC_URL);
+  console.log(c.gray(`See ${seeUrls.join(' and ')}`));
 }
 
 function printGroupedFindings(

@@ -32,6 +32,8 @@ export function regexFallbackTokens(text: string): Token[] {
   const sseHelperRe = /^(?:sse_client|sse_app|connect_sse|handle_post_message)$/;
   const sseTransportValRe = /\btransport['"]?\s*[:=]\s*(['"])sse\1/g;
   const sseEndpointValRe = /\bevent['"]?\s*[:=]\s*(['"])endpoint\1/g;
+  const appResourceUriRe = /['"]?(?:ui\/)?resourceUri['"]?\s*:\s*(['"])((?:\\.|(?!\1).)*)\1/g;
+  const appMimeTypeRe = /\b(?:mime_type|mimeType)['"]?\s*[:=]\s*(['"])((?:\\.|(?!\1).)*)\1/g;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -75,9 +77,9 @@ export function regexFallbackTokens(text: string): Token[] {
     if (im) {
       const modules = (im[1] ?? im[2] ?? '').split(',').map((s) => s.trim().split(/\s+as\s+/)[0]);
       for (const mod of modules) {
-        // Same allowlist as the AST scanner: only mcp/httpx module paths are
+        // Same allowlist as the AST scanner: only mcp/fastmcp/httpx module paths are
         // surfaced, so `import initialize` can't collide with method-string rules.
-        if (!/^(mcp|httpx)(\.|$)/.test(mod)) continue;
+        if (!/^(mcp|fastmcp|httpx)(\.|$)/.test(mod)) continue;
         tokens.push({
           kind: 'string',
           value: mod,
@@ -148,6 +150,18 @@ export function regexFallbackTokens(text: string): Token[] {
     sseEndpointValRe.lastIndex = 0;
     while ((m = sseEndpointValRe.exec(line)) !== null) {
       tokens.push({ kind: 'key', value: 'event', line: ln, col: m.index + 1, sseEndpointEvent: true });
+    }
+
+    appResourceUriRe.lastIndex = 0;
+    while ((m = appResourceUriRe.exec(line)) !== null) {
+      tokens.push({ kind: 'string', value: m[2], line: ln, col: m.index + 1, appKind: 'resource-uri' });
+    }
+
+    if (line.includes('ui://')) {
+      appMimeTypeRe.lastIndex = 0;
+      while ((m = appMimeTypeRe.exec(line)) !== null) {
+        tokens.push({ kind: 'string', value: m[2], line: ln, col: m.index + 1, appKind: 'mime-type' });
+      }
     }
   }
 

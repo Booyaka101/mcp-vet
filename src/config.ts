@@ -6,6 +6,7 @@ import {
   TsSdkRuleId,
   SecurityRuleId,
   AuditRuleId,
+  AppRuleId,
   Confidence,
 } from './types';
 
@@ -16,7 +17,13 @@ export type SdkGroupConfig = 'auto' | 'v1' | 'v2' | 'off';
 export type PySdkConfig = SdkGroupConfig;
 
 /** Any rule id accepted by `only` / `disable`. */
-export type ConfigRuleId = PatternId | PySdkRuleId | TsSdkRuleId | SecurityRuleId | AuditRuleId;
+export type ConfigRuleId =
+  | PatternId
+  | PySdkRuleId
+  | TsSdkRuleId
+  | SecurityRuleId
+  | AuditRuleId
+  | AppRuleId;
 
 export interface Config {
   ignore?: string[];
@@ -32,6 +39,8 @@ export interface Config {
   tsSdk?: SdkGroupConfig;
   /** SEC_* prompt-injection / tool-poisoning / hidden-Unicode checks (default true) */
   security?: boolean;
+  /** MCP_APP_* MCP Apps (@modelcontextprotocol/ext-apps) checks (default true) */
+  apps?: boolean;
 }
 
 const CONFIG_NAMES = ['.mcpvetrc.json', 'mcp-vet.config.json'];

@@ -47,6 +47,12 @@ ISSUERISH = re.compile(r"\biss\b|issuer", re.I)
 # AccessToken(..., client_id=...)` mentions client_id but is not that.
 TOKENISH = re.compile(r"(^|[._])tokens?([._]|$)|access_?token|oauth_?token|refresh_?token|bearer_?token", re.I)
 CLIENT_SECRETISH = re.compile(r"client_secret", re.I)
+APP_CSP_KEYS = {
+    "connectDomains", "resourceDomains", "frameDomains", "baseUriDomains",
+    "connect_domains", "resource_domains", "frame_domains", "base_uri_domains",
+}
+APP_UI_ANCESTORS = {"ui", "io.modelcontextprotocol/ui", "_meta", "meta"}
+APP_UI_SIBLINGS = {"resourceUri", "resource_uri", "csp", "prefersBorder", "ui/resourceUri"}
 
 
 def _func_mentions_caps(func):
@@ -331,12 +337,20 @@ class Scanner:
             # module named e.g. `initialize` must not collide with the
             # method-string rules.
             if isinstance(node, ast.ImportFrom) and node.module and (
-                "." in node.module or node.module in ("mcp", "httpx")
+                "." in node.module or node.module in ("mcp", "httpx", "fastmcp")
             ):
                 self.tokens.append(
                     {"kind": "string", "value": node.module, "line": node.lineno,
                      "col": self._col(node), "importModule": True}
                 )
+            elif isinstance(node, ast.Import):
+                for a in node.names:
+                    if "." not in a.name and a.name in ("mcp", "httpx", "fastmcp"):
+                        line = getattr(a, "lineno", None) or node.lineno
+                        self.tokens.append(
+                            {"kind": "string", "value": a.name, "line": line,
+                             "col": self._col(a) or self._col(node), "importModule": True}
+                        )
 
     def _maybe_cred_key(self, key_node):
         """Emit a credKey token when `key_node` is clearly NOT issuer-derived.
@@ -360,7 +374,7 @@ class Scanner:
                 {"kind": "name", "value": text, "line": s.lineno, "col": self._col(s), "credKey": True}
             )
 
-    def visit(self, node, in_caps):
+    def visit(self, node, in_caps, key_path=()):
         self.emit_for(node, in_caps)
 
         # Credential-store subscript assignment: store[server_url] = {...client_secret...}
@@ -373,9 +387,24 @@ class Scanner:
                             self._maybe_cred_key(tgt.slice)
 
         if isinstance(node, ast.Dict):
+            dict_keys = {}
+            for k, v in zip(node.keys, node.values):
+                if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                    dict_keys[k.value] = v
+            has_ui_sibling = any(sk in dict_keys for sk in APP_UI_SIBLINGS)
+            uri_node = dict_keys.get("uri")
+            uri_str = uri_node.value if isinstance(uri_node, ast.Constant) and isinstance(uri_node.value, str) else None
+            in_ui_dict = bool(APP_UI_ANCESTORS.intersection(key_path)) or has_ui_sibling
+
+            if uri_str and uri_str.startswith("ui://") and ("text" in dict_keys or "blob" in dict_keys) and "mimeType" not in dict_keys and "mime_type" not in dict_keys:
+                self.tokens.append({
+                    "kind": "key", "value": "uri", "line": uri_node.lineno,
+                    "col": self._col(uri_node), "appKind": "mime-type", "appField": "missing-mimeType"
+                })
+
             for k, v in zip(node.keys, node.values):
                 if k is not None:
-                    self.visit(k, in_caps)
+                    self.visit(k, in_caps, key_path)
                     if isinstance(k, ast.Constant) and isinstance(k.value, str):
                         tok = {"kind": "key", "value": k.value, "line": k.lineno, "col": self._col(k)}
                         if k.value in CAP:
@@ -387,8 +416,34 @@ class Scanner:
                         if isinstance(v, ast.Constant) and v.value == "endpoint" and k.value == "event":
                             tok["sseEndpointEvent"] = True
                         self.tokens.append(tok)
+
+                        # MCP Apps metadata tags
+                        if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                            if k.value == "ui/resourceUri" or (k.value in ("resourceUri", "resource_uri") and (in_ui_dict or k.value == "resourceUri")):
+                                self.tokens.append({
+                                    "kind": "string", "value": v.value, "line": v.lineno,
+                                    "col": self._col(v), "appKind": "resource-uri", "appField": k.value
+                                })
+                            elif k.value == "domain" and ("ui" in key_path or "io.modelcontextprotocol/ui" in key_path or has_ui_sibling):
+                                self.tokens.append({
+                                    "kind": "string", "value": v.value, "line": v.lineno,
+                                    "col": self._col(v), "appKind": "domain", "appField": "domain"
+                                })
+                            elif k.value in ("mimeType", "mime_type") and uri_str and uri_str.startswith("ui://"):
+                                self.tokens.append({
+                                    "kind": "string", "value": v.value, "line": v.lineno,
+                                    "col": self._col(v), "appKind": "mime-type", "appField": k.value
+                                })
+                        elif k.value in APP_CSP_KEYS and isinstance(v, (ast.List, ast.Tuple)) and ("csp" in key_path or in_ui_dict):
+                            for elem in v.elts:
+                                if isinstance(elem, ast.Constant) and isinstance(elem.value, str):
+                                    self.tokens.append({
+                                        "kind": "string", "value": elem.value, "line": elem.lineno,
+                                        "col": self._col(elem), "appKind": "csp-origin", "appField": k.value
+                                    })
                 child_caps = in_caps or (isinstance(k, ast.Constant) and k.value == "capabilities")
-                self.visit(v, child_caps)
+                next_path = (*key_path, k.value) if isinstance(k, ast.Constant) and isinstance(k.value, str) else key_path
+                self.visit(v, child_caps, next_path)
             return
 
         if isinstance(node, ast.Call):
@@ -402,12 +457,22 @@ class Scanner:
                     creds = any(_subtree_mentions_credentials(a) for a in value_side)
                 if creds and not _looks_like_token_store(fname, node):
                     self._maybe_cred_key(node.args[0])
+
+            # MCP Apps resource call/decorator context: @mcp.resource("ui://...", mime_type=...)
+            has_ui_uri_arg = any(
+                isinstance(a, ast.Constant) and isinstance(a.value, str) and a.value.startswith("ui://")
+                for a in node.args
+            ) or any(
+                kw.arg in ("uri", "resource_uri", "resourceUri") and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str) and kw.value.value.startswith("ui://")
+                for kw in node.keywords
+            )
+
             # A call to ClientCapabilities(...) / ServerCapabilities(...) is itself
             # a capabilities container — its args/kwargs are structurally in-caps.
             caps_ctx = in_caps or _func_mentions_caps(node.func)
-            self.visit(node.func, in_caps)
+            self.visit(node.func, in_caps, key_path)
             for a in node.args:
-                self.visit(a, caps_ctx)
+                self.visit(a, caps_ctx, key_path)
             for kw in node.keywords:
                 if kw.arg is not None:
                     line = getattr(kw, "lineno", None) or getattr(kw.value, "lineno", 0)
@@ -440,12 +505,23 @@ class Scanner:
                     if isinstance(kw.value, ast.Constant) and kw.value.value == "endpoint" and kw.arg == "event":
                         tok["sseEndpointEvent"] = True
                     self.tokens.append(tok)
+
+                    if kw.arg in ("mime_type", "mimeType") and has_ui_uri_arg and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                        self.tokens.append({
+                            "kind": "string", "value": kw.value.value, "line": kw.value.lineno,
+                            "col": self._col(kw.value), "appKind": "mime-type", "appField": kw.arg
+                        })
+                    if kw.arg in ("resourceUri", "resource_uri") and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str) and (kw.arg == "resourceUri" or APP_UI_ANCESTORS.intersection(key_path)):
+                        self.tokens.append({
+                            "kind": "string", "value": kw.value.value, "line": kw.value.lineno,
+                            "col": self._col(kw.value), "appKind": "resource-uri", "appField": kw.arg
+                        })
                 child_caps = caps_ctx or (kw.arg == "capabilities")
-                self.visit(kw.value, child_caps)
+                self.visit(kw.value, child_caps, key_path)
             return
 
         for child in ast.iter_child_nodes(node):
-            self.visit(child, in_caps)
+            self.visit(child, in_caps, key_path)
 
 
 def scan_source(src):

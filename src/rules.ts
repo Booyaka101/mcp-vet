@@ -8,6 +8,7 @@ import {
   TsSdkRuleId,
   SecurityRuleId,
   AuditRuleId,
+  AppRuleId,
   ViolationId,
   Severity,
   Confidence,
@@ -29,6 +30,8 @@ import {
   PY_SDK_MIGRATION_URL,
   PY_SDK_RELEASES_URL,
   TS_SDK_MIGRATION_URL,
+  EXT_APPS_SPEC_URL,
+  GHSA_H9J8_URL,
 } from './constants';
 
 interface RuleMeta {
@@ -528,6 +531,79 @@ export const RUNTIME_RULES: Record<RuntimeRuleId, RuntimeRuleMeta> = {
     after:
       'Migrate to Streamable HTTP: one endpoint, POST with an optional SSE response body — replace SSEServerTransport with StreamableHTTPServerTransport and collapse the GET /sse + POST /messages pair into a single POST endpoint.',
     docUrl: DEPRECATED_REGISTRY_URL,
+  },
+
+  // --- added in 0.18.0 — MCP Apps (@modelcontextprotocol/ext-apps) runtime checks ---
+
+  'app-invalid-resource-uri': {
+    id: 'app-invalid-resource-uri',
+    label: 'tool _meta.ui.resourceUri does not use the ui:// scheme',
+    severity: 'ERROR',
+    explanation:
+      'MCP Apps (@modelcontextprotocol/ext-apps) require _meta.ui.resourceUri to use the ui:// scheme. Non-ui:// URIs (such as https:// or relative paths) are silently dropped by MCP App hosts (ext-apps#671).',
+    after: '_meta: { ui: { resourceUri: "ui://my-app/view.html" } }',
+    docUrl: EXT_APPS_SPEC_URL,
+  },
+  'app-missing-mime-profile': {
+    id: 'app-missing-mime-profile',
+    label: 'ui:// resource MIME type missing ;profile=mcp-app',
+    severity: 'ERROR',
+    explanation:
+      'MCP App resources served over ui:// MUST return MIME type "text/html;profile=mcp-app" (RESOURCE_MIME_TYPE). Plain "text/html" or other MIME types fail to render in conformant MCP App hosts.',
+    after: 'mimeType: "text/html;profile=mcp-app" // or RESOURCE_MIME_TYPE from @modelcontextprotocol/ext-apps/server',
+    docUrl: EXT_APPS_SPEC_URL,
+  },
+  'app-missing-ui-extension': {
+    id: 'app-missing-ui-extension',
+    label: 'server capabilities omit io.modelcontextprotocol/ui extension',
+    severity: 'WARN',
+    explanation:
+      'Server exposes tools with _meta.ui.resourceUri, but its advertised capabilities (initialize or server/discover) omit capabilities.extensions["io.modelcontextprotocol/ui"]. Strict MCP App hosts check this extension capability before enabling UI rendering.',
+    after:
+      'capabilities: { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } } }',
+    docUrl: EXT_APPS_SPEC_URL,
+  },
+  'app-unsafe-csp': {
+    id: 'app-unsafe-csp',
+    label: 'unsafe origin in MCP App _meta.ui.csp',
+    severity: 'ERROR',
+    explanation:
+      'MCP App _meta.ui.csp (connectDomains, resourceDomains, frameDomains, baseUriDomains) contains a wildcard origin (* or https://*) or non-loopback plaintext http:// origin, weakening the sandbox Content Security Policy.',
+    after:
+      'csp: { connectDomains: ["https://api.example.com"], resourceDomains: ["https://cdn.example.com"] } // http:// only for localhost/127.0.0.1/[::1]',
+    docUrl: EXT_APPS_SPEC_URL,
+  },
+  'app-invalid-domain': {
+    id: 'app-invalid-domain',
+    label: 'invalid hostname or sandbox origin in _meta.ui.domain',
+    severity: 'ERROR',
+    explanation:
+      'MCP App _meta.ui.domain must be a bare hostname or <sha256[:32]>.claudemcpcontent.com sandbox domain without URL schemes, paths, trailing slashes, ports, or wildcards.',
+    after: 'domain: "widget.example.com" // or "<sha256[:32]>.claudemcpcontent.com" (no https://, no trailing /)',
+    docUrl: EXT_APPS_SPEC_URL,
+  },
+  'app-frame-ancestors': {
+    id: 'app-frame-ancestors',
+    label: 'CSP frame-ancestors meta tag inside MCP App HTML',
+    severity: 'ERROR',
+    explanation:
+      'Served MCP App HTML embeds a <meta http-equiv="Content-Security-Policy" content="...frame-ancestors..."> tag. frame-ancestors in <meta> CSP policies is invalid per HTML/CSP specs and interferes with host iframe embedding; configure framing via host _meta.ui.csp.frameDomains instead.',
+    after:
+      'Remove frame-ancestors from <meta http-equiv="Content-Security-Policy"> in the UI HTML and configure sandbox origins via _meta.ui.csp.',
+    docUrl: EXT_APPS_SPEC_URL,
+  },
+  'app-frame-nav-escape': {
+    id: 'app-frame-nav-escape',
+    label: 'frame navigation escape sink in MCP App view (GHSA-h9j8-vj8g-v3gg)',
+    severity: 'WARN',
+    explanation:
+      'MCP App view mutates window.location / location.href / location.replace / location.assign or calls history.pushState/replaceState with a non-hash target (GHSA-h9j8-vj8g-v3gg), risking sandbox frame navigation escape or origin corruption.',
+    after: [
+      '// GHSA-h9j8-vj8g-v3gg: use the ext-apps host postMessage bridge (app.openLink) for external URLs,',
+      "// or in-app state / hash-only routes (location.hash = '#step' or history.pushState(s, '', '#step')).",
+      "await app.openLink({ url: 'https://example.com' });",
+    ].join('\n'),
+    docUrl: GHSA_H9J8_URL,
   },
 };
 
@@ -1401,6 +1477,84 @@ export const AUDIT_RULES: Record<AuditRuleId, AuditRuleMeta> = {
     after:
       'Inspect the changed, added, or removed tool definitions before trusting the server; if the change is intentional, re-pin with `mcp-vet audit --probe --pin .mcp-vet-pins.json`.',
     docUrl: SECURITY_BEST_PRACTICES_URL,
+  },
+};
+
+export interface AppRuleMeta {
+  id: AppRuleId;
+  label: string;
+  severity: Severity;
+  explanation: string;
+  after: string;
+  docUrl: string;
+}
+
+/**
+ * MCP Apps (`@modelcontextprotocol/ext-apps`) validation rules (added in 0.18.0 —
+ * 100% deterministic, zero Chromium). Static severities map to BREAKING /
+ * DEPRECATED; `mcp-vet probe` maps them onto ERROR / WARN via `RUNTIME_RULES`.
+ */
+export const APP_RULES: Record<AppRuleId, AppRuleMeta> = {
+  MCP_APP_INVALID_RESOURCE_URI: {
+    id: 'MCP_APP_INVALID_RESOURCE_URI',
+    label: '_meta.ui.resourceUri does not start with ui://',
+    severity: 'BREAKING',
+    explanation:
+      'MCP Apps (@modelcontextprotocol/ext-apps) require _meta.ui.resourceUri to use the ui:// scheme. Bare https:// URLs or relative paths are silently dropped by MCP App hosts (ext-apps#671).',
+    after: '_meta: { ui: { resourceUri: "ui://my-app/view.html" } }',
+    docUrl: EXT_APPS_SPEC_URL,
+  },
+  MCP_APP_MISSING_MIME_PROFILE: {
+    id: 'MCP_APP_MISSING_MIME_PROFILE',
+    label: 'ui:// resource missing text/html;profile=mcp-app MIME type',
+    severity: 'BREAKING',
+    explanation:
+      'ui:// MCP App resource registrations and responses MUST return MIME type "text/html;profile=mcp-app" (RESOURCE_MIME_TYPE). Plain "text/html" or other MIME types fail to render in MCP App hosts.',
+    after:
+      'mimeType: "text/html;profile=mcp-app" // or import { RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server"',
+    docUrl: EXT_APPS_SPEC_URL,
+  },
+  MCP_APP_UNSAFE_CSP: {
+    id: 'MCP_APP_UNSAFE_CSP',
+    label: 'unsafe wildcard or plaintext http:// origin in _meta.ui.csp',
+    severity: 'BREAKING',
+    explanation:
+      'MCP App _meta.ui.csp (connectDomains, resourceDomains, frameDomains, baseUriDomains) uses a wildcard (*, https://*) or non-loopback plaintext http:// origin, weakening the sandbox Content Security Policy.',
+    after:
+      'csp: { connectDomains: ["https://api.example.com"], resourceDomains: ["https://cdn.example.com"] } // http:// only for localhost/127.0.0.1/[::1]',
+    docUrl: EXT_APPS_SPEC_URL,
+  },
+  MCP_APP_INVALID_DOMAIN: {
+    id: 'MCP_APP_INVALID_DOMAIN',
+    label: 'invalid hostname or sandbox origin in _meta.ui.domain',
+    severity: 'BREAKING',
+    explanation:
+      'MCP App _meta.ui.domain must be a valid hostname or <sha256[:32]>.claudemcpcontent.com sandbox origin without URL schemes, paths, trailing slashes, ports, or wildcards.',
+    after: 'domain: "widget.example.com" // or "<sha256[:32]>.claudemcpcontent.com" (no https://, no trailing /)',
+    docUrl: EXT_APPS_SPEC_URL,
+  },
+  MCP_APP_FRAME_ANCESTORS: {
+    id: 'MCP_APP_FRAME_ANCESTORS',
+    label: 'HTML <meta http-equiv="Content-Security-Policy"> sets frame-ancestors',
+    severity: 'BREAKING',
+    explanation:
+      'MCP App HTML contains <meta http-equiv="Content-Security-Policy" content="...frame-ancestors...">, which blocks host iframe embedding or fails browser meta-CSP validation.',
+    after:
+      'Remove frame-ancestors from <meta http-equiv="Content-Security-Policy"> in served UI HTML; manage framing policy via _meta.ui.csp on the host.',
+    docUrl: EXT_APPS_SPEC_URL,
+  },
+  MCP_APP_FRAME_NAV_ESCAPE: {
+    id: 'MCP_APP_FRAME_NAV_ESCAPE',
+    label: 'frame navigation escape sink in MCP App view (GHSA-h9j8-vj8g-v3gg)',
+    severity: 'DEPRECATED',
+    explanation:
+      'MCP App view mutates window.location / location.href / location.replace / location.assign or calls history.pushState/replaceState with a non-hash target (GHSA-h9j8-vj8g-v3gg), risking sandbox frame navigation escape.',
+    after: [
+      '// GHSA-h9j8-vj8g-v3gg: use the ext-apps postMessage bridge (app.openLink) for external links,',
+      "// or manage navigation in-app via React/DOM state or hash routes (location.hash = '#step' / history.pushState(s, '', '#step')).",
+      "await app.openLink({ url: 'https://example.com' });",
+    ].join('\n'),
+    docUrl: GHSA_H9J8_URL,
   },
 };
 

@@ -1,0 +1,380 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const here = dirname(fileURLToPath(import.meta.url));
+const repoRoot = join(here, '..');
+const cli = join(repoRoot, 'dist', 'cli.js');
+const appFixtures = join(repoRoot, 'test', 'apps-fixtures');
+const probeFixtures = join(repoRoot, 'test', 'probe-fixtures');
+
+const {
+  isValidUiResourceUri,
+  isValidMcpAppMimeType,
+  classifyCspOrigin,
+  validateCspConfig,
+  validateAppDomain,
+  inspectAppHtml,
+} = require('../dist/apps.js');
+const { APP_RULES, RUNTIME_RULES } = require('../dist/rules.js');
+const { ALL_APP_RULE_IDS } = require('../dist/types.js');
+const { renderSarif } = require('../dist/reporters.js');
+
+function runScan(args, env = {}) {
+  const res = spawnSync(process.execPath, [cli, ...args, '--no-files', '--no-color'], {
+    encoding: 'utf8',
+    env: { ...process.env, ...env },
+  });
+  let findings = [];
+  if (args.includes('--json')) {
+    try {
+      findings = JSON.parse(res.stdout);
+    } catch {
+      /* leave [] */
+    }
+  }
+  return { status: res.status, stdout: res.stdout, stderr: res.stderr, findings };
+}
+
+function runProbe(args) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [cli, 'probe', '--no-color', ...args], {
+      encoding: 'utf8',
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => (stdout += d));
+    child.stderr.on('data', (d) => (stderr += d));
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
+async function runProbeJson(args) {
+  const res = await runProbe(['--json', ...args]);
+  let findings = [];
+  try {
+    findings = JSON.parse(res.stdout);
+  } catch {
+    /* leave [] */
+  }
+  return { ...res, findings };
+}
+
+function startHttpFixture(mode) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(probeFixtures, 'server-http.mjs'), mode]);
+    let out = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error('HTTP fixture did not print PORT within 10 s'));
+    }, 10_000);
+    child.stdout.on('data', (d) => {
+      out += d;
+      const m = /PORT=(\d+)/.exec(out);
+      if (m) {
+        clearTimeout(timer);
+        resolve({ url: `http://127.0.0.1:${m[1]}`, kill: () => child.kill() });
+      }
+    });
+    child.on('exit', () => clearTimeout(timer));
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests: shared validator helpers & rule metadata
+// ---------------------------------------------------------------------------
+
+test('ext-apps shared validators accept valid values and reject malformed inputs', () => {
+  assert.equal(isValidUiResourceUri('ui://weather/widget.html'), true);
+  assert.equal(isValidUiResourceUri('ui://widget'), true);
+  assert.equal(isValidUiResourceUri('https://example.com/widget.html'), false);
+  assert.equal(isValidUiResourceUri('/relative/widget.html'), false);
+  assert.equal(isValidUiResourceUri('ui://'), false);
+  assert.equal(isValidUiResourceUri(''), false);
+
+  assert.equal(isValidMcpAppMimeType('text/html;profile=mcp-app'), true);
+  assert.equal(isValidMcpAppMimeType('text/html; charset=utf-8; profile=mcp-app'), true);
+  assert.equal(isValidMcpAppMimeType('text/html'), false);
+  assert.equal(isValidMcpAppMimeType('text/plain'), false);
+
+  assert.equal(classifyCspOrigin('https://api.example.com'), null);
+  assert.equal(classifyCspOrigin('https://*.example.com'), null);
+  assert.equal(classifyCspOrigin('http://localhost:3000'), null);
+  assert.equal(classifyCspOrigin('http://127.0.0.1:8080'), null);
+  assert.equal(classifyCspOrigin('http://[::1]:5173'), null);
+  assert.equal(classifyCspOrigin('*')?.tier, 'error');
+  assert.equal(classifyCspOrigin('https://*')?.tier, 'error');
+  assert.equal(classifyCspOrigin('http://api.example.com')?.tier, 'warn');
+
+  const cspIssues = validateCspConfig({
+    connectDomains: ['*', 'http://localhost:3000'],
+    resourceDomains: ['https://*'],
+    frameDomains: ['http://remote.example.com'],
+    baseUriDomains: ['https://cdn.example.com'],
+  });
+  assert.equal(cspIssues.length, 3);
+
+  assert.equal(validateAppDomain('widget.example.com'), null);
+  assert.equal(validateAppDomain('a1b2c3d4e5f60718293a4b5c6d7e8f90.claudemcpcontent.com'), null);
+  assert.ok(validateAppDomain('https://widget.example.com'));
+  assert.ok(validateAppDomain('widget.example.com/'));
+  assert.ok(validateAppDomain('widget.example.com/ui'));
+  assert.ok(validateAppDomain('short.claudemcpcontent.com'));
+  assert.ok(validateAppDomain('*.example.com'));
+});
+
+test('inspectAppHtml flags frame-ancestors and non-hash nav escapes while ignoring comments and hash routes', () => {
+  const html = [
+    '<!doctype html>',
+    '<html>',
+    '<head>',
+    '  <!-- <meta http-equiv="Content-Security-Policy" content="frame-ancestors \'none\'"> -->',
+    '  <meta http-equiv="Content-Security-Policy" content="default-src \'self\'; frame-ancestors \'none\'">',
+    '</head>',
+    '<body>',
+    '  <script>',
+    '    // window.location = "https://ignored.example";',
+    '    const url = "https://example.com/ok";',
+    '    location.href = url;',
+    '    history.pushState({}, "", "#safe-tab");',
+    '    history.replaceState({}, "", "/unsafe-path");',
+    '  </script>',
+    '</body>',
+    '</html>',
+  ].join('\n');
+  const findings = inspectAppHtml(html, { file: 'view.html', mode: 'scan' });
+  const ids = findings.map((f) => f.patternId);
+  assert.deepEqual(ids, [
+    'MCP_APP_FRAME_ANCESTORS',
+    'MCP_APP_FRAME_NAV_ESCAPE',
+    'MCP_APP_FRAME_NAV_ESCAPE',
+  ]);
+  assert.equal(findings[0].line, 5);
+  assert.equal(findings[0].severity, 'BREAKING');
+  assert.equal(findings[1].line, 11);
+  assert.equal(findings[1].severity, 'DEPRECATED');
+  assert.equal(findings[2].line, 13);
+});
+
+test('APP_RULES and app RuntimeRuleIds carry valid metadata and no /draft/ docUrls', () => {
+  assert.equal(ALL_APP_RULE_IDS.length, 6);
+  for (const id of ALL_APP_RULE_IDS) {
+    const r = APP_RULES[id];
+    assert.ok(r && r.docUrl && !r.docUrl.includes('/draft/'), id);
+  }
+  for (const id of [
+    'app-invalid-resource-uri',
+    'app-missing-mime-profile',
+    'app-missing-ui-extension',
+    'app-unsafe-csp',
+    'app-invalid-domain',
+    'app-frame-ancestors',
+    'app-frame-nav-escape',
+  ]) {
+    const r = RUNTIME_RULES[id];
+    assert.ok(r && r.docUrl && !r.docUrl.includes('/draft/'), id);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Static scan fixtures: clean, dirty, non-MCP negatives, flags, suppressions
+// ---------------------------------------------------------------------------
+
+test('clean MCP App server + HTML + TSX view produces zero findings', () => {
+  const res = runScan([join(appFixtures, 'clean-server'), '--json']);
+  assert.equal(res.status, 0, JSON.stringify(res.findings, null, 2));
+  assert.deepEqual(res.findings, []);
+});
+
+test('dirty MCP App fixtures trigger all 6 MCP_APP_* rules across TS, TSX, Python, and HTML', () => {
+  const res = runScan([join(appFixtures, 'dirty-server'), '--json']);
+  assert.equal(res.status, 1, 'BREAKING MCP App findings fail default gate');
+  const detected = new Set(res.findings.map((f) => f.patternId));
+  for (const id of ALL_APP_RULE_IDS) {
+    assert.ok(detected.has(id), `expected ${id} in ${[...detected].join(', ')}`);
+  }
+
+  // Verify TS, TSX, Python, and HTML files all produced findings
+  const files = new Set(res.findings.map((f) => f.file));
+  assert.ok(files.has('broken-server.ts'));
+  assert.ok(files.has('broken-view.tsx'));
+  assert.ok(files.has('broken_server.py'));
+  assert.ok(files.has('broken-view.html'));
+
+  // Wildcard CSP is BREAKING; non-loopback http:// CSP is DEPRECATED; loopback 127.0.0.1 is clean
+  const cspFindings = res.findings.filter(
+    (f) => f.file === 'broken-server.ts' && f.patternId === 'MCP_APP_UNSAFE_CSP',
+  );
+  assert.equal(cspFindings.length, 3, JSON.stringify(cspFindings, null, 2));
+  assert.equal(cspFindings.filter((f) => f.severity === 'BREAKING').length, 2);
+  assert.equal(cspFindings.filter((f) => f.severity === 'DEPRECATED').length, 1);
+  assert.ok(!cspFindings.some((f) => f.explanation.includes('127.0.0.1')));
+
+  // Commented-out nav escape and #safe-hash in broken-view.html are skipped
+  const htmlNav = res.findings.filter(
+    (f) => f.file === 'broken-view.html' && f.patternId === 'MCP_APP_FRAME_NAV_ESCAPE',
+  );
+  assert.equal(htmlNav.length, 5, JSON.stringify(htmlNav, null, 2));
+});
+
+test('non-MCP web HTML and TS negatives produce 0 findings without --apps; --apps scans standalone HTML only', () => {
+  const clean = runScan([join(appFixtures, 'non-mcp-web'), '--json']);
+  assert.equal(clean.status, 0);
+  assert.deepEqual(clean.findings, []);
+
+  const forced = runScan([join(appFixtures, 'non-mcp-web'), '--apps', '--json']);
+  assert.equal(forced.status, 1);
+  assert.ok(forced.findings.every((f) => f.file === 'index.html'));
+  assert.ok(forced.findings.some((f) => f.patternId === 'MCP_APP_FRAME_ANCESTORS'));
+  assert.ok(forced.findings.some((f) => f.patternId === 'MCP_APP_FRAME_NAV_ESCAPE'));
+});
+
+test('scan supports --no-apps, config apps:false, --only/--disable, inline suppression, and SARIF', () => {
+  const dirtyDir = join(appFixtures, 'dirty-server');
+  const off = runScan([dirtyDir, '--no-apps', '--json']);
+  assert.equal(off.status, 0);
+  assert.deepEqual(off.findings, []);
+
+  const only = runScan([dirtyDir, '--only', 'MCP_APP_INVALID_DOMAIN', '--json']);
+  assert.equal(only.status, 1);
+  assert.ok(only.findings.length > 0);
+  assert.ok(only.findings.every((f) => f.patternId === 'MCP_APP_INVALID_DOMAIN'));
+
+  const dir = mkdtempSync(join(tmpdir(), 'mcp-vet-apps-cfg-'));
+  try {
+    writeFileSync(join(dir, '.mcpvetrc.json'), JSON.stringify({ apps: false }), 'utf8');
+    const cfgOff = runScan([dirtyDir, '--config', join(dir, '.mcpvetrc.json'), '--json']);
+    assert.equal(cfgOff.status, 0);
+    assert.deepEqual(cfgOff.findings, []);
+
+    const suppTs = join(dir, 'suppressed.ts');
+    writeFileSync(
+      suppTs,
+      [
+        "import '@modelcontextprotocol/ext-apps/server';",
+        'export const t = {',
+        "  _meta: { ui: { resourceUri: 'https://bad.example' } }, // mcp-vet-disable-line MCP_APP_INVALID_RESOURCE_URI",
+        '};',
+      ].join('\n'),
+      'utf8',
+    );
+    const suppRes = runScan([suppTs, '--json']);
+    assert.equal(suppRes.status, 0);
+    assert.deepEqual(suppRes.findings, []);
+
+    const suppHtml = join(dir, 'suppressed.html');
+    writeFileSync(
+      suppHtml,
+      [
+        '<html><head>',
+        '<!-- mcp-vet-disable-next-line MCP_APP_FRAME_ANCESTORS -->',
+        '<meta http-equiv="Content-Security-Policy" content="frame-ancestors \'none\'">',
+        '</head></html>',
+      ].join('\n'),
+      'utf8',
+    );
+    const htmlRes = runScan([suppHtml, '--apps', '--json']);
+    assert.equal(htmlRes.status, 0);
+    assert.deepEqual(htmlRes.findings, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  const sarif = JSON.parse(renderSarif({ findings: only.findings }));
+  const driverIds = sarif.runs[0].tool.driver.rules.map((r) => r.id);
+  assert.ok(driverIds.includes('MCP_APP_INVALID_DOMAIN'));
+  assert.ok(!driverIds.includes('MCP_APP_UNSAFE_CSP'), 'unfired app rule omitted from SARIF driver');
+});
+
+// ---------------------------------------------------------------------------
+// Live probe integration (stdio + Streamable HTTP, zero Chromium)
+// ---------------------------------------------------------------------------
+
+test('probe validates clean stdio MCP App server with 0 findings', async () => {
+  const res = await runProbeJson([
+    '--spec-version',
+    '2026-07-28',
+    join(probeFixtures, 'server-apps.mjs'),
+    'clean',
+  ]);
+  assert.equal(res.status, 0, `${res.stderr}\n${JSON.stringify(res.findings)}`);
+  assert.deepEqual(res.findings, []);
+});
+
+test('probe catches all runtime MCP App violations on broken stdio server and respects --no-apps', async () => {
+  const serverPath = join(probeFixtures, 'server-apps.mjs');
+  const res = await runProbeJson(['--spec-version', '2026-07-28', serverPath, 'broken']);
+  assert.equal(res.status, 1, res.stderr);
+  const ids = new Set(res.findings.map((f) => f.patternId));
+  for (const id of [
+    'app-invalid-resource-uri',
+    'app-missing-mime-profile',
+    'app-missing-ui-extension',
+    'app-unsafe-csp',
+    'app-invalid-domain',
+    'app-frame-ancestors',
+    'app-frame-nav-escape',
+  ]) {
+    assert.ok(ids.has(id), `expected ${id} in ${[...ids].join(', ')}`);
+  }
+
+  const noApps = await runProbeJson([
+    '--no-apps',
+    '--spec-version',
+    '2026-07-28',
+    serverPath,
+    'broken',
+  ]);
+  assert.ok(!noApps.findings.some((f) => f.patternId.startsWith('app-')));
+});
+
+test('probe deduplicates resources/read across multiple tools sharing one ui:// URI', async () => {
+  const res = await runProbeJson([
+    '--spec-version',
+    '2026-07-28',
+    join(probeFixtures, 'server-apps.mjs'),
+    'dedup',
+  ]);
+  assert.equal(res.status, 0, JSON.stringify(res.findings, null, 2));
+  assert.deepEqual(res.findings, []);
+});
+
+test('HTTP probe validates MCP Apps over Streamable HTTP (clean vs broken + --no-apps)', async () => {
+  const cleanSrv = await startHttpFixture('apps-clean');
+  try {
+    const clean = await runProbeJson(['--spec-version', '2026-07-28', cleanSrv.url]);
+    assert.equal(clean.status, 0, JSON.stringify(clean.findings, null, 2));
+    assert.deepEqual(clean.findings, []);
+  } finally {
+    cleanSrv.kill();
+  }
+
+  const brokenSrv = await startHttpFixture('apps-broken');
+  try {
+    const broken = await runProbeJson(['--spec-version', '2026-07-28', brokenSrv.url]);
+    assert.equal(broken.status, 1, broken.stderr);
+    const ids = new Set(broken.findings.map((f) => f.patternId));
+    for (const id of [
+      'app-missing-mime-profile',
+      'app-missing-ui-extension',
+      'app-unsafe-csp',
+      'app-invalid-domain',
+      'app-frame-ancestors',
+      'app-frame-nav-escape',
+    ]) {
+      assert.ok(ids.has(id), `expected ${id} in ${[...ids].join(', ')}`);
+    }
+
+    const noApps = await runProbeJson(['--no-apps', '--spec-version', '2026-07-28', brokenSrv.url]);
+    assert.equal(noApps.status, 0, JSON.stringify(noApps.findings, null, 2));
+    assert.deepEqual(noApps.findings, []);
+  } finally {
+    brokenSrv.kill();
+  }
+});

@@ -12,6 +12,89 @@ const SSE_OPTION_KEYS = new Set(['eventStore', 'resumptionToken', 'onresumptiont
 // The variadic registration methods removed in SDK v2 (registerTool/-Prompt/
 // -Resource replace them).
 const VARIADIC_REG = new Set(['tool', 'prompt', 'resource']);
+const APP_CSP_ARRAY_KEYS = new Set([
+  'connectDomains',
+  'resourceDomains',
+  'frameDomains',
+  'baseUriDomains',
+  'connect_domains',
+  'resource_domains',
+  'frame_domains',
+  'base_uri_domains',
+]);
+const APP_UI_ANCESTORS = new Set(['ui', 'io.modelcontextprotocol/ui', '_meta', 'meta', 'uiMeta']);
+const APP_UI_SIBLINGS = new Set(['resourceUri', 'resource_uri', 'csp', 'prefersBorder', 'ui/resourceUri']);
+const HTML_HINT_RE = /<(?:!doctype\s+html|html|head|meta|script|body)\b/i;
+
+function unwrapParens(node: Node): Node {
+  let cur = node;
+  while (cur.getKind() === SyntaxKind.ParenthesizedExpression) {
+    cur = (cur as any).getExpression();
+  }
+  return cur;
+}
+
+function stringLitValue(node: Node | undefined): string | undefined {
+  if (!node) return undefined;
+  const k = node.getKind();
+  if (k !== SyntaxKind.StringLiteral && k !== SyntaxKind.NoSubstitutionTemplateLiteral) {
+    return undefined;
+  }
+  try {
+    return (node as any).getLiteralValue();
+  } catch {
+    return undefined;
+  }
+}
+
+function getPropKeyChain(node: Node): string[] {
+  const keys: string[] = [];
+  let depth = 0;
+  for (const anc of node.getAncestors()) {
+    if (depth++ > 14) break;
+    if (anc.getKind() === SyntaxKind.PropertyAssignment) {
+      const name = safePropName(anc);
+      if (name) keys.push(name);
+    }
+  }
+  return keys;
+}
+
+function isInUiResourceContext(pa: Node): boolean {
+  const obj = pa.getParent()?.asKind(SyntaxKind.ObjectLiteralExpression);
+  if (obj) {
+    for (const prop of obj.getProperties()) {
+      if (prop.getKind() !== SyntaxKind.PropertyAssignment) continue;
+      const pName = safePropName(prop);
+      if (pName === 'uri' || pName === 'resourceUri' || pName === 'resource_uri') {
+        const val = stringLitValue(prop.asKind(SyntaxKind.PropertyAssignment)!.getInitializer());
+        if (val !== undefined) return val.startsWith('ui://');
+      }
+    }
+  }
+  let depth = 0;
+  for (const anc of pa.getAncestors()) {
+    if (depth++ > 12) break;
+    const k = anc.getKind();
+    if (k === SyntaxKind.CallExpression) {
+      const call = anc.asKind(SyntaxKind.CallExpression)!;
+      const exprText = call.getExpression().getText();
+      if (/(?:^|\.)registerAppResource$/.test(exprText)) return true;
+      if (/(?:^|\.)(?:registerResource|resource|setRequestHandler)$/.test(exprText)) {
+        const strArgs = call.getArguments().map((a) => stringLitValue(a)).filter((v): v is string => v !== undefined);
+        if (strArgs.some((v) => v.startsWith('ui://'))) return true;
+        if (strArgs.some((v) => /^[a-z][a-z0-9+.-]*:\/\//i.test(v))) return false;
+      }
+    } else if (k === SyntaxKind.IfStatement) {
+      const cond = anc.asKind(SyntaxKind.IfStatement)!.getExpression().getText();
+      if (cond.includes('ui://')) return true;
+    } else if (k === SyntaxKind.CaseClause) {
+      const expr = anc.asKind(SyntaxKind.CaseClause)!.getExpression().getText();
+      if (expr.includes('ui://')) return true;
+    }
+  }
+  return false;
+}
 
 /**
  * The name a request handler gives its second (context) parameter, or
@@ -293,6 +376,22 @@ export function analyzeTs(absPath: string, text: string): Token[] {
         return;
       }
 
+      if (kind === SyntaxKind.TemplateExpression) {
+        const raw = node.getText();
+        if (HTML_HINT_RE.test(raw)) {
+          const te = node.asKind(SyntaxKind.TemplateExpression)!;
+          let reconstructed = te.getHead().getLiteralText();
+          for (const span of te.getTemplateSpans()) {
+            const exprText = span.getExpression().getText();
+            const nlCount = (exprText.match(/\n/g) || []).length;
+            reconstructed += '__EXPR__' + '\n'.repeat(nlCount) + span.getLiteral().getLiteralText();
+          }
+          const { line, col } = posOf(node);
+          tokens.push({ kind: 'string', value: reconstructed, line, col: col !== undefined ? col + 1 : undefined, appHtml: true });
+        }
+        return;
+      }
+
       if (kind === SyntaxKind.NumericLiteral) {
         const raw = node.getText();
         let value = raw;
@@ -418,6 +517,14 @@ export function analyzeTs(absPath: string, text: string): Token[] {
             }
             continue;
           }
+          if (exprText === 'registerAppResource' && args.length >= 3) {
+            const uriVal = stringLitValue(args[2]);
+            if (uriVal !== undefined) {
+              const { line, col } = posOf(args[2]);
+              tokens.push({ kind: 'string', value: uriVal, line, col, appKind: 'resource-uri', appField: 'registerAppResource' });
+            }
+            continue;
+          }
           if (exprText !== 'require' && exprText !== 'import') continue;
           const arg = args[0];
           const kind = arg?.getKind();
@@ -436,6 +543,43 @@ export function analyzeTs(absPath: string, text: string): Token[] {
         }
         const pae = expr.asKind(SyntaxKind.PropertyAccessExpression)!;
         const method = pae.getName();
+        if (method === 'registerAppResource' && args.length >= 3) {
+          const uriVal = stringLitValue(args[2]);
+          if (uriVal !== undefined) {
+            const { line, col } = posOf(args[2]);
+            tokens.push({ kind: 'string', value: uriVal, line, col, appKind: 'resource-uri', appField: 'registerAppResource' });
+          }
+        }
+        const dottedCallee = expr.getText().replace(/\s+/g, '');
+        if (/^(?:(?:window|self|globalThis|document|top|parent)\.)?location\.(?:replace|assign)$/.test(dottedCallee)) {
+          const { line, col } = posOf(expr);
+          tokens.push({ kind: 'name', value: `${dottedCallee}(...)`, line, col, appKind: 'nav-escape', appField: method });
+        } else if (/^(?:(?:window|self|globalThis)\.)?history\.(?:pushState|replaceState)$/.test(dottedCallee)) {
+          if (args.length >= 3) {
+            const targetArg = unwrapParens(args[2]);
+            const tk = targetArg.getKind();
+            const lit = stringLitValue(targetArg);
+            let safe = false;
+            if (tk === SyntaxKind.NullKeyword || (tk === SyntaxKind.Identifier && targetArg.getText() === 'undefined')) {
+              safe = true;
+            } else if (lit !== undefined) {
+              safe = lit === '' || lit.startsWith('#');
+            } else if (tk === SyntaxKind.TemplateExpression) {
+              safe = targetArg.asKind(SyntaxKind.TemplateExpression)!.getHead().getLiteralText().startsWith('#');
+            }
+            if (!safe) {
+              const { line, col } = posOf(expr);
+              tokens.push({
+                kind: 'name',
+                value: `${dottedCallee}(..., ${targetArg.getText()})`,
+                line,
+                col,
+                appKind: 'nav-escape',
+                appField: method,
+              });
+            }
+          }
+        }
         if (method === 'setRequestHandler' || method === 'setNotificationHandler') {
           const first = args[0];
           if (first && first.getKind() === SyntaxKind.Identifier) {
@@ -564,7 +708,24 @@ export function analyzeTs(absPath: string, text: string): Token[] {
     for (const bin of sf.getDescendantsOfKind(SyntaxKind.BinaryExpression)) {
       try {
         if (bin.getOperatorToken().getKind() !== SyntaxKind.EqualsToken) continue;
-        const left = bin.getLeft();
+        const left = unwrapParens(bin.getLeft());
+        if (left.getKind() === SyntaxKind.PropertyAccessExpression) {
+          const lhsText = left.getText().replace(/\s+/g, '');
+          if (
+            /^(?:window|self|globalThis|document|top|parent)\.location$/.test(lhsText) ||
+            /^(?:(?:window|self|globalThis|document|top|parent)\.)?location\.(?:href|pathname|search)$/.test(lhsText)
+          ) {
+            const { line, col } = posOf(left);
+            tokens.push({
+              kind: 'name',
+              value: `${lhsText} =`,
+              line,
+              col,
+              appKind: 'nav-escape',
+              appField: 'location assignment',
+            });
+          }
+        }
         if (left.getKind() !== SyntaxKind.ElementAccessExpression) continue;
         const ea = left.asKind(SyntaxKind.ElementAccessExpression)!;
         const baseText = ea.getExpression().getText();
@@ -625,8 +786,72 @@ export function analyzeTs(absPath: string, text: string): Token[] {
           }
         }
         emitKey(pa.getNameNode(), name, benign, literalValue);
+
+        // MCP Apps (@modelcontextprotocol/ext-apps) metadata tags
+        const chain = getPropKeyChain(pa);
+        const inUiAnc = chain.some((k) => APP_UI_ANCESTORS.has(k));
+        if (
+          literalValue !== undefined &&
+          (name === 'ui/resourceUri' ||
+            ((name === 'resourceUri' || name === 'resource_uri') && (inUiAnc || name === 'resourceUri')))
+        ) {
+          const { line, col } = posOf(init!);
+          tokens.push({ kind: 'string', value: literalValue, line, col, appKind: 'resource-uri', appField: name });
+        } else if (
+          APP_CSP_ARRAY_KEYS.has(name) &&
+          init?.getKind() === SyntaxKind.ArrayLiteralExpression &&
+          (chain.includes('csp') || inUiAnc)
+        ) {
+          for (const elem of init.asKind(SyntaxKind.ArrayLiteralExpression)!.getElements()) {
+            const elemVal = stringLitValue(elem);
+            if (elemVal !== undefined) {
+              const { line, col } = posOf(elem);
+              tokens.push({ kind: 'string', value: elemVal, line, col, appKind: 'csp-origin', appField: name });
+            }
+          }
+        } else if (name === 'domain' && literalValue !== undefined) {
+          const parentObj = pa.getParent()?.asKind(SyntaxKind.ObjectLiteralExpression);
+          const hasUiSibling =
+            parentObj?.getProperties().some((p) => APP_UI_SIBLINGS.has(safePropName(p) ?? '')) ?? false;
+          if (chain.includes('ui') || chain.includes('io.modelcontextprotocol/ui') || hasUiSibling) {
+            const { line, col } = posOf(init!);
+            tokens.push({ kind: 'string', value: literalValue, line, col, appKind: 'domain', appField: 'domain' });
+          }
+        } else if ((name === 'mimeType' || name === 'mime_type') && literalValue !== undefined) {
+          if (isInUiResourceContext(pa)) {
+            const { line, col } = posOf(init!);
+            tokens.push({ kind: 'string', value: literalValue, line, col, appKind: 'mime-type', appField: name });
+          }
+        }
       } catch {
         /* computed / unusual key */
+      }
+    }
+    for (const obj of sf.getDescendantsOfKind(SyntaxKind.ObjectLiteralExpression)) {
+      try {
+        const props = obj.getProperties();
+        if (props.some((p) => p.getKind() === SyntaxKind.SpreadAssignment)) continue;
+        let uiUriNode: Node | undefined;
+        let hasBody = false;
+        let hasMime = false;
+        for (const p of props) {
+          if (p.getKind() !== SyntaxKind.PropertyAssignment) continue;
+          const pName = safePropName(p);
+          if (pName === 'uri') {
+            const v = stringLitValue(p.asKind(SyntaxKind.PropertyAssignment)!.getInitializer());
+            if (v && v.startsWith('ui://')) uiUriNode = p;
+          } else if (pName === 'text' || pName === 'blob') {
+            hasBody = true;
+          } else if (pName === 'mimeType' || pName === 'mime_type') {
+            hasMime = true;
+          }
+        }
+        if (uiUriNode && hasBody && !hasMime) {
+          const { line, col } = posOf(uiUriNode);
+          tokens.push({ kind: 'key', value: 'uri', line, col, appKind: 'mime-type', appField: 'missing-mimeType' });
+        }
+      } catch {
+        /* ignore */
       }
     }
     for (const sp of sf.getDescendantsOfKind(SyntaxKind.ShorthandPropertyAssignment)) {

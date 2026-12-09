@@ -60,6 +60,11 @@
       "type": "boolean",
       "description": "Enable SEC_* prompt-injection, tool-poisoning, and hidden-Unicode checks (false mirrors --no-security).",
       "default": true
+    },
+    "apps": {
+      "type": "boolean",
+      "description": "Enable MCP_APP_* validation checks for MCP Apps (@modelcontextprotocol/ext-apps) metadata and HTML (false mirrors --no-apps).",
+      "default": true
     }
   },
   "$defs": {
@@ -123,7 +128,13 @@
         "SEC_CLIENT_INSECURE_URL",
         "SEC_CLIENT_SECRET_LITERAL",
         "SEC_CROSS_SERVER_SHADOWING",
-        "SEC_TOOL_PIN_MISMATCH"
+        "SEC_TOOL_PIN_MISMATCH",
+        "MCP_APP_INVALID_RESOURCE_URI",
+        "MCP_APP_MISSING_MIME_PROFILE",
+        "MCP_APP_UNSAFE_CSP",
+        "MCP_APP_INVALID_DOMAIN",
+        "MCP_APP_FRAME_ANCESTORS",
+        "MCP_APP_FRAME_NAV_ESCAPE"
       ]
     },
     "patternId": {

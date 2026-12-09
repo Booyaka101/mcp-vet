@@ -10,10 +10,12 @@ import {
   ALL_PY_SDK_RULE_IDS,
   ALL_TS_SDK_RULE_IDS,
   ALL_SECURITY_RULE_IDS,
+  ALL_APP_RULE_IDS,
   PatternId,
   PySdkRuleId,
   TsSdkRuleId,
   SecurityRuleId,
+  AppRuleId,
   Confidence,
 } from './types';
 import { getVersion } from './constants';
@@ -40,12 +42,13 @@ function fail(msg: string): never {
   process.exit(2);
 }
 
-type AnyRuleId = PatternId | PySdkRuleId | TsSdkRuleId | SecurityRuleId;
+type AnyRuleId = PatternId | PySdkRuleId | TsSdkRuleId | SecurityRuleId | AppRuleId;
 const ALL_RULE_IDS: AnyRuleId[] = [
   ...ALL_PATTERN_IDS,
   ...ALL_PY_SDK_RULE_IDS,
   ...ALL_TS_SDK_RULE_IDS,
   ...ALL_SECURITY_RULE_IDS,
+  ...ALL_APP_RULE_IDS,
 ];
 
 function parsePatternIds(raw: string | undefined): AnyRuleId[] | undefined {
@@ -183,6 +186,8 @@ function scanMain(): void {
     )
     .option('--no-ts-sdk', 'disable the TS_SDK_V1 rule group entirely (pre-0.14.0 output)')
     .option('--no-security', 'disable the SEC_* prompt-injection / tool-poisoning / hidden-Unicode checks')
+    .option('--apps', 'enable MCP App HTML scanning for standalone .html files in the target directory')
+    .option('--no-apps', 'disable the MCP_APP_* MCP Apps (@modelcontextprotocol/ext-apps) validation checks')
     .option('--config <path>', 'path to a config file (.mcpvetrc.json)')
     .option('--fix', 'auto-apply the safe mechanical fixes in place (currently: -32002 → -32602)')
     .option('--dry-run', 'with --fix: print the rewrites that would be made, without changing files')
@@ -232,6 +237,7 @@ function scanMain(): void {
     pySdk: string | boolean;
     tsSdk: string | boolean;
     security: boolean;
+    apps?: boolean;
     config?: string;
     fix?: boolean;
     dryRun?: boolean;
@@ -286,16 +292,20 @@ function scanMain(): void {
     ALL_TS_SDK_RULE_IDS.includes(id as TsSdkRuleId);
   const isSecurity = (id: AnyRuleId): id is SecurityRuleId =>
     ALL_SECURITY_RULE_IDS.includes(id as SecurityRuleId);
+  const isApp = (id: AnyRuleId): id is AppRuleId =>
+    ALL_APP_RULE_IDS.includes(id as AppRuleId);
 
   let enabled = new Set<PatternId>(ALL_PATTERN_IDS);
   let pySdkEnabled = new Set<PySdkRuleId>(ALL_PY_SDK_RULE_IDS);
   let tsSdkEnabled = new Set<TsSdkRuleId>(ALL_TS_SDK_RULE_IDS);
   let securityEnabled = new Set<SecurityRuleId>(ALL_SECURITY_RULE_IDS);
+  let appEnabled = new Set<AppRuleId>(ALL_APP_RULE_IDS);
   if (only && only.length) {
     enabled = new Set(only.filter(isPattern));
     pySdkEnabled = new Set(only.filter(isPySdk));
     tsSdkEnabled = new Set(only.filter(isTsSdk));
     securityEnabled = new Set(only.filter(isSecurity));
+    appEnabled = new Set(only.filter(isApp));
   }
   // `disable` always applies on top — so a CLI --disable still narrows a config `only`.
   if (disable && disable.length) {
@@ -304,13 +314,15 @@ function scanMain(): void {
       if (isPySdk(id)) pySdkEnabled.delete(id);
       if (isTsSdk(id)) tsSdkEnabled.delete(id);
       if (isSecurity(id)) securityEnabled.delete(id);
+      if (isApp(id)) appEnabled.delete(id);
     }
   }
   if (
     enabled.size === 0 &&
     pySdkEnabled.size === 0 &&
     tsSdkEnabled.size === 0 &&
-    securityEnabled.size === 0
+    securityEnabled.size === 0 &&
+    appEnabled.size === 0
   ) {
     fail('no rules enabled after applying --only/--disable.');
   }
@@ -341,6 +353,14 @@ function scanMain(): void {
       ? config.security
       : opts.security;
   const security = securityFlag !== false && securityEnabled.size > 0;
+
+  const appsForceHtml = fromCli('apps') && opts.apps === true;
+  const appsFlag = fromCli('apps')
+    ? opts.apps
+    : config.apps != null
+      ? config.apps
+      : true;
+  const apps = appsFlag !== false && appEnabled.size > 0;
 
   const maxKbRaw = Number(opts.maxFileSize);
   if (!Number.isFinite(maxKbRaw) || maxKbRaw < 0) fail(`invalid --max-file-size "${opts.maxFileSize}".`);
@@ -388,6 +408,9 @@ function scanMain(): void {
       tsSdkEnabled,
       security,
       securityEnabled,
+      apps,
+      appsForceHtml,
+      appEnabled,
     });
   } catch (err) {
     if (err instanceof ScanError) fail(err.message);
