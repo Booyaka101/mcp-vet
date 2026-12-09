@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'">
+  <title>Clean MCP App View</title>
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module">
+    import { App } from '@modelcontextprotocol/ext-apps';
+    const app = new App({ name: 'Weather', version: '1.0.0' });
+    // window.location = 'https://ignored-in-comment.example';
+    function openDocs() {
+      app.openLink({ url: 'https://modelcontextprotocol.io' });
+    }
+    function selectTab(id) {
+      history.pushState({ id }, '', `#tab-${id}`);
+      location.hash = `#tab-${id}`;
+    }
+    console.log(window.location.href === 'about:blank', openDocs, selectTab);
+  </script>
+</body>
+</html>

@@ -40,6 +40,7 @@ export async function runProbeCli(argv: string[]): Promise<number> {
     )
     .option('--timeout <ms>', 'per-request timeout in milliseconds', '8000')
     .option('--no-security', 'disable tool metadata security checks (SEC_HIDDEN_UNICODE, SEC_TOOL_POISONING, SEC_SENSITIVE_PATH_EXFIL)')
+    .option('--no-apps', 'disable MCP Apps (@modelcontextprotocol/ext-apps) validation checks')
     .option('--fail-on <level>', `exit non-zero on: ${FAILON_VALUES.join(' | ')}`, 'breaking')
     .option('--json', 'print findings as a JSON array to stdout (notices go to stderr)')
     .option('--sarif [file]', 'write a SARIF 2.1.0 report (default file: mcp-vet.sarif)')
@@ -63,6 +64,7 @@ export async function runProbeCli(argv: string[]): Promise<number> {
     spec?: string;
     timeout: string;
     security: boolean;
+    apps: boolean;
     failOn: string;
     json?: boolean;
     sarif?: string | boolean;
@@ -108,7 +110,7 @@ export async function runProbeCli(argv: string[]): Promise<number> {
 
   let result;
   try {
-    result = await probeServer(target, { specVersion, timeoutMs, specChecks, security: opts.security });
+    result = await probeServer(target, { specVersion, timeoutMs, specChecks, security: opts.security, apps: opts.apps });
   } catch (err) {
     if (err instanceof ProbeError) fail(err.message);
     throw err;

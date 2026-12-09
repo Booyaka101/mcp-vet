@@ -35,7 +35,16 @@ export type { FixResult } from './autofix';
 
 export { renderJson, renderMarkdown, renderSarif, toPublicFinding, reportAuditTerminal } from './reporters';
 
-export { RULES, RUNTIME_RULES, PLUGIN_RULES, PY_SDK_RULES, TS_SDK_RULES, SECURITY_RULES, AUDIT_RULES } from './rules';
+export {
+  RULES,
+  RUNTIME_RULES,
+  PLUGIN_RULES,
+  PY_SDK_RULES,
+  TS_SDK_RULES,
+  SECURITY_RULES,
+  AUDIT_RULES,
+  APP_RULES,
+} from './rules';
 export type {
   RuntimeRuleMeta,
   PluginRuleMeta,
@@ -43,6 +52,7 @@ export type {
   TsSdkRuleMeta,
   SecurityRuleMeta,
   AuditRuleMeta,
+  AppRuleMeta,
 } from './rules';
 
 export {
@@ -66,6 +76,8 @@ export {
   CHANGELOG_URL,
   DEPRECATED_REGISTRY_URL,
   SECURITY_BEST_PRACTICES_URL,
+  EXT_APPS_SPEC_URL,
+  GHSA_H9J8_URL,
   SEP_2106_URL,
   JSON_SCHEMA_2020_12,
   AGENT_PLUGINS_SPEC_URL,
@@ -143,6 +155,24 @@ export type {
 } from './pinning';
 
 export { remoteUrlIssue, isLoopbackHost } from './config-utils';
+export {
+  isValidUiResourceUri,
+  isValidMcpAppMimeType,
+  classifyCspOrigin,
+  validateCspConfig,
+  validateAppDomain,
+  inspectAppHtml,
+  applyAppRules,
+  inspectProbeApps,
+} from './apps';
+export type {
+  AppSeverityMode,
+  CspOriginIssue,
+  CspIssue,
+  AppHtmlOptions,
+  ApplyAppOptions,
+  ProbeAppsOptions,
+} from './apps';
 
 export {
   ALL_PATTERN_IDS,
@@ -152,6 +182,7 @@ export {
   ALL_TS_SDK_RULE_IDS,
   ALL_SECURITY_RULE_IDS,
   ALL_AUDIT_RULE_IDS,
+  ALL_APP_RULE_IDS,
   SPEC_VERSIONS,
 } from './types';
 export type {
@@ -163,6 +194,7 @@ export type {
   TsSdkRuleId,
   SecurityRuleId,
   AuditRuleId,
+  AppRuleId,
   ViolationId,
   SpecVersion,
   Severity,

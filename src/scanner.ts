@@ -7,9 +7,11 @@ import {
   PySdkRuleId,
   TsSdkRuleId,
   SecurityRuleId,
+  AppRuleId,
   ALL_PY_SDK_RULE_IDS,
   ALL_TS_SDK_RULE_IDS,
   ALL_SECURITY_RULE_IDS,
+  ALL_APP_RULE_IDS,
   Confidence,
 } from './types';
 import { applyRules, applyPySdkRules, applyTsSdkRules } from './rules';
@@ -20,10 +22,17 @@ import { parseSuppressions } from './suppress';
 import { IgnoreMatcher } from './ignore';
 import { detectMcpSdk, detectTsSdk, SdkDetection, TsSdkDetection } from './sdk-detect';
 import { inspectTextSecurity, inspectHiddenUnicodeLines } from './security';
+import {
+  applyAppRules,
+  hasAppContext,
+  inspectAppHtml,
+  isAppHtmlPaired,
+} from './apps';
 
 const SKIP_DIRS = new Set(['node_modules', '.git', '__pycache__', 'dist', 'build']);
 const TS_EXT = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
 const PY_EXT = new Set(['.py']);
+const HTML_EXT = new Set(['.html', '.htm']);
 
 const CONF_RANK: Record<Confidence, number> = { low: 1, medium: 2, high: 3 };
 
@@ -64,6 +73,18 @@ export interface ScanOptions {
   security?: boolean;
   /** the SEC_* rules to evaluate; defaults to all of them */
   securityEnabled?: Set<SecurityRuleId>;
+  /**
+   * Run deterministic MCP Apps (`@modelcontextprotocol/ext-apps`) validation
+   * (`MCP_APP_*`). Defaults to true; pass `false` (`--no-apps`) to disable.
+   */
+  apps?: boolean;
+  /**
+   * When true (`--apps` flag), scan standalone `.html`/`.htm` files even when
+   * no sibling `ui://` or `ext-apps` pairing is present.
+   */
+  appsForceHtml?: boolean;
+  /** the MCP_APP_* rules to evaluate; defaults to all of them */
+  appEnabled?: Set<AppRuleId>;
 }
 
 export type PythonMode = 'ast' | 'regex' | 'none' | 'n/a';
@@ -135,7 +156,7 @@ export class ScanError extends Error {}
 interface ScanFile {
   abs: string;
   rel: string;
-  lang: 'ts' | 'py' | 'skill';
+  lang: 'ts' | 'py' | 'skill' | 'html';
 }
 
 /** Strip a leading UTF-8 BOM so line 1 and AST parsing behave correctly. */
@@ -147,15 +168,25 @@ function toPosix(p: string): string {
   return p.split(path.sep).join('/');
 }
 
-function classify(name: string, includeSkill: boolean): 'ts' | 'py' | 'skill' | null {
+function classify(
+  name: string,
+  includeSkill: boolean,
+  includeHtml: boolean,
+): 'ts' | 'py' | 'skill' | 'html' | null {
   if (includeSkill && name === 'SKILL.md') return 'skill';
   const ext = path.extname(name).toLowerCase();
   if (TS_EXT.has(ext)) return 'ts';
   if (PY_EXT.has(ext)) return 'py';
+  if (includeHtml && HTML_EXT.has(ext)) return 'html';
   return null;
 }
 
-function walk(root: string, ignore: IgnoreMatcher, includeSkill: boolean): ScanFile[] {
+function walk(
+  root: string,
+  ignore: IgnoreMatcher,
+  includeSkill: boolean,
+  includeHtml: boolean,
+): ScanFile[] {
   const files: ScanFile[] = [];
   const stack: string[] = [root];
 
@@ -177,7 +208,7 @@ function walk(root: string, ignore: IgnoreMatcher, includeSkill: boolean): ScanF
         continue;
       }
       if (!e.isFile()) continue;
-      const lang = classify(e.name, includeSkill);
+      const lang = classify(e.name, includeSkill, includeHtml);
       if (!lang) continue;
       if (ignore.matches(rel)) continue;
       files.push({ abs: full, rel, lang });
@@ -186,7 +217,12 @@ function walk(root: string, ignore: IgnoreMatcher, includeSkill: boolean): ScanF
   return files;
 }
 
-function collectFiles(roots: string[], ignore: IgnoreMatcher, includeSkill: boolean): ScanFile[] {
+function collectFiles(
+  roots: string[],
+  ignore: IgnoreMatcher,
+  includeSkill: boolean,
+  includeHtml: boolean,
+): ScanFile[] {
   const all: ScanFile[] = [];
   const seen = new Set<string>();
   for (const root of roots) {
@@ -199,10 +235,10 @@ function collectFiles(roots: string[], ignore: IgnoreMatcher, includeSkill: bool
     }
     let found: ScanFile[];
     if (stat.isFile()) {
-      const lang = classify(path.basename(abs), includeSkill);
+      const lang = classify(path.basename(abs), includeSkill, includeHtml);
       found = lang ? [{ abs, rel: path.basename(abs), lang }] : [];
     } else {
-      found = walk(abs, ignore, includeSkill);
+      found = walk(abs, ignore, includeSkill, includeHtml);
     }
     for (const f of found) {
       const key = path.normalize(f.abs).toLowerCase();
@@ -218,7 +254,11 @@ function collectFiles(roots: string[], ignore: IgnoreMatcher, includeSkill: bool
 export function scan(roots: string[], opts: ScanOptions): ScanResult {
   const securityEnabled = opts.securityEnabled ?? new Set<SecurityRuleId>(ALL_SECURITY_RULE_IDS);
   const securityActive = opts.security !== false && securityEnabled.size > 0;
-  const files = collectFiles(roots, opts.ignore, securityActive);
+  const appEnabled = opts.appEnabled ?? new Set<AppRuleId>(ALL_APP_RULE_IDS);
+  const appsActive = opts.apps !== false && appEnabled.size > 0;
+  const allCollected = collectFiles(roots, opts.ignore, securityActive, appsActive);
+  const htmlFiles = allCollected.filter((f) => f.lang === 'html');
+  const files = allCollected.filter((f) => f.lang !== 'html');
   const maxBytes = opts.maxFileSizeKb > 0 ? opts.maxFileSizeKb * 1024 : Infinity;
   const skippedLargeFiles: string[] = [];
 
@@ -348,7 +388,7 @@ export function scan(roots: string[], opts: ScanOptions): ScanResult {
       addSec(fnd);
     }
     for (const t of tokens) {
-      if (t.kind !== 'string' || t.importModule) continue;
+      if (t.kind !== 'string' || t.importModule || t.appHtml) continue;
       for (const fnd of inspectTextSecurity(t.value, {
         file: f.rel,
         absPath: f.abs,
@@ -363,6 +403,25 @@ export function scan(roots: string[], opts: ScanOptions): ScanResult {
       }
     }
     pushFindings(lines, secFindings);
+  };
+
+  let hasSiblingAppPairing = false;
+  const emitAppsForSource = (
+    f: ScanFile,
+    lines: string[],
+    tokens: Token[],
+    source: NonNullable<Finding['source']>,
+  ) => {
+    if (!appsActive) return;
+    if (hasAppContext(tokens, 'pairing')) hasSiblingAppPairing = true;
+    pushFindings(
+      lines,
+      applyAppRules(f.rel, lines, tokens, {
+        enabled: appEnabled,
+        absPath: f.abs,
+        source,
+      }),
+    );
   };
 
   // TypeScript / JavaScript
@@ -380,6 +439,7 @@ export function scan(roots: string[], opts: ScanOptions): ScanResult {
     emitForFile(f, lines, tokens, 'ts-morph');
     emitTsSdkForFile(f, lines, tokens);
     emitSecurityForSource(f, lines, tokens, 'ts-morph');
+    emitAppsForSource(f, lines, tokens, 'ts-morph');
   }
 
   // Python
@@ -398,6 +458,7 @@ export function scan(roots: string[], opts: ScanOptions): ScanResult {
         emitForFile(f, lines, tokens, 'python-ast');
         emitPySdkForFile(f, lines, tokens, 'python-ast');
         emitSecurityForSource(f, lines, tokens, 'python-ast');
+        emitAppsForSource(f, lines, tokens, 'python-ast');
       }
     } else if (opts.pythonFallback) {
       pythonMode = 'regex';
@@ -409,9 +470,33 @@ export function scan(roots: string[], opts: ScanOptions): ScanResult {
         emitForFile(f, lines, tokens, 'regex');
         emitPySdkForFile(f, lines, tokens, 'regex');
         emitSecurityForSource(f, lines, tokens, 'regex');
+        emitAppsForSource(f, lines, tokens, 'regex');
       }
     } else {
       pythonMode = 'none';
+    }
+  }
+
+  // Standalone HTML files (scanned only when paired with ui://, ext-apps, or --apps)
+  let htmlFilesScanned = 0;
+  if (appsActive && htmlFiles.length > 0) {
+    for (const f of htmlFiles) {
+      const text = readText(f);
+      if (text === null) continue;
+      if (!isAppHtmlPaired(text, f.abs, hasSiblingAppPairing, Boolean(opts.appsForceHtml))) {
+        continue;
+      }
+      htmlFilesScanned++;
+      const lines = text.split(/\r?\n/);
+      pushFindings(
+        lines,
+        inspectAppHtml(text, {
+          file: f.rel,
+          absPath: f.abs,
+          mode: 'scan',
+          enabled: appEnabled,
+        }),
+      );
     }
   }
 
@@ -448,7 +533,7 @@ export function scan(roots: string[], opts: ScanOptions): ScanResult {
 
   const result: ScanResult = {
     findings,
-    filesScanned: files.length,
+    filesScanned: files.length + htmlFilesScanned,
     pythonFilesFound: pyFiles.length,
     pythonMode,
     suppressedCount,

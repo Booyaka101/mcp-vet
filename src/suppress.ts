@@ -6,6 +6,7 @@ import {
   ALL_TS_SDK_RULE_IDS,
   ALL_SECURITY_RULE_IDS,
   ALL_AUDIT_RULE_IDS,
+  ALL_APP_RULE_IDS,
 } from './types';
 
 /**
@@ -22,6 +23,7 @@ const ALL = new Set<ViolationId>([
   ...ALL_TS_SDK_RULE_IDS,
   ...ALL_SECURITY_RULE_IDS,
   ...ALL_AUDIT_RULE_IDS,
+  ...ALL_APP_RULE_IDS,
 ]);
 const DIRECTIVE_RE = /mcp-vet-disable-(file|next-line|line)\b([^\r\n]*)/g;
 

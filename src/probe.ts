@@ -30,6 +30,8 @@ import { RUNTIME_RULES } from './rules';
 import { getVersion } from './constants';
 import { analyzeSchemaDialect, DialectIssue } from './schema-dialect';
 import { inspectToolMetadata } from './security';
+import { inspectProbeApps } from './apps';
+import { isPlainObject } from './schema-dialect';
 
 /** Operational failure — the server could not be probed at all. */
 export class ProbeError extends Error {}
@@ -57,6 +59,11 @@ export interface ProbeOptions {
    * `tools/list` regardless of spec revision (default true; pass false for `--no-security`).
    */
   security?: boolean;
+  /**
+   * Run deterministic MCP Apps (`@modelcontextprotocol/ext-apps`) checks on
+   * UI tools, capabilities, and `resources/read` HTML (default true; pass false for `--no-apps`).
+   */
+  apps?: boolean;
 }
 
 export interface ProbeResult {
@@ -414,6 +421,7 @@ function statelessMeta() {
 interface AttemptResult {
   ok: boolean;
   tools?: any[];
+  capabilities?: Record<string, unknown>;
   evidence: string;
   /** the still-open connection on success — the caller closes it */
   conn?: Connection;
@@ -479,7 +487,13 @@ async function tryClassic(target: ProbeTarget, opts: ProbeOptions): Promise<Atte
       conn.close();
       return { ok: false, evidence: 'tools/list after handshake answered without a tools array' };
     }
-    return { ok: true, tools, conn, evidence: 'initialize handshake + tools/list succeeded' };
+    return {
+      ok: true,
+      tools,
+      ...(isPlainObject(init.result?.capabilities) ? { capabilities: init.result.capabilities } : {}),
+      conn,
+      evidence: 'initialize handshake + tools/list succeeded',
+    };
   } catch (err) {
     conn.close();
     return { ok: false, evidence: (err as Error).message };
@@ -493,6 +507,7 @@ async function tryClassic(target: ProbeTarget, opts: ProbeOptions): Promise<Atte
 interface CheckOutcome {
   /** true = passed, false = violation, null = skipped/inconclusive */
   ok: boolean | null;
+  capabilities?: Record<string, unknown>;
   finding?: Finding;
   note: string;
 }
@@ -528,6 +543,7 @@ async function checkServerDiscover(
       : '';
     return {
       ok: true,
+      capabilities: caps,
       note: `server/discover: capabilities advertised (${Object.keys(caps).join(', ') || 'empty object'})${versions}`,
     };
   } catch (err) {
@@ -625,24 +641,17 @@ function dialectFinding(
   field: 'inputSchema' | 'outputSchema',
   issue: DialectIssue,
 ): Finding {
-  const rule = RUNTIME_RULES['json-schema-dialect'];
   const evidence =
     issue.kind === 'explicit'
       ? `tool "${toolName}" ${field}: $schema = ${issue.schemaValue} (${issue.dialect})`
       : `tool "${toolName}" ${field}: no $schema, uses ${issue.keywords!.join('; ')}`;
-  return {
-    file: targetLabel,
-    line: 1,
-    patternId: rule.id,
-    patternLabel: rule.label,
-    severity: rule.severity,
-    // an explicit old $schema is deterministic; keyword inference is heuristic
-    confidence: issue.kind === 'explicit' ? 'high' : 'medium',
-    explanation: rule.explanation,
-    docUrl: rule.docUrl,
-    before: evidence,
-    after: rule.after,
-  };
+  // an explicit old $schema is deterministic; keyword inference is heuristic
+  return runtimeFinding(
+    'json-schema-dialect',
+    targetLabel,
+    evidence,
+    issue.kind === 'explicit' ? 'high' : 'medium',
+  );
 }
 
 export function targetLabel(target: ProbeTarget): string {
@@ -1241,6 +1250,7 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
   let discoverOk: boolean | null = null;
   let errorCodeOk: boolean | null = null;
   let conn: Connection | null = null;
+  let serverCapabilities: Record<string, unknown> | undefined = undefined;
 
   try {
     if (opts.specVersion === '2026-07-28') {
@@ -1257,6 +1267,7 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
           // Confirmed: the server works — but only through the removed handshake.
           tools = cl.tools!;
           conn = cl.conn!;
+          if (cl.capabilities) serverCapabilities = cl.capabilities;
           notes.push(`fallback probe: ${cl.evidence}`);
           findings.push(runtimeFinding('requires-initialize-handshake', label, st.evidence));
         } else {
@@ -1270,6 +1281,7 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
       // so even a handshake-only server gets a complete migration report.
       const disc = await checkServerDiscover(conn, label, opts);
       discoverOk = disc.ok;
+      if (disc.capabilities) serverCapabilities = disc.capabilities;
       notes.push(disc.note);
       if (disc.finding) findings.push(disc.finding);
 
@@ -1286,6 +1298,23 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
       }
       tools = cl.tools!;
       conn = cl.conn!;
+      if (cl.capabilities) serverCapabilities = cl.capabilities;
+    }
+
+    if (opts.apps !== false && tools && conn) {
+      const appRes = await inspectProbeApps({
+        targetLabel: label,
+        tools,
+        serverCapabilities,
+        readResource: (uri) =>
+          conn!.request(
+            'resources/read',
+            { uri, ...(opts.specVersion === '2026-07-28' ? { _meta: statelessMeta() } : {}) },
+            opts.timeoutMs,
+          ),
+      });
+      findings.push(...appRes.findings);
+      notes.push(...appRes.notes);
     }
   } finally {
     conn?.close();

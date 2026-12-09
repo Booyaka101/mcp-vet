@@ -93,7 +93,15 @@ export type RuntimeRuleId =
   | 'dcr-still-advertised'
   | 'auth-metadata-missing-iss'
   // added in 0.10.4 — the deprecated HTTP+SSE transport (SEP-2596)
-  | 'legacy-sse-transport';
+  | 'legacy-sse-transport'
+  // added in 0.18.0: MCP Apps (@modelcontextprotocol/ext-apps) runtime validation
+  | 'app-invalid-resource-uri'
+  | 'app-missing-mime-profile'
+  | 'app-missing-ui-extension'
+  | 'app-unsafe-csp'
+  | 'app-invalid-domain'
+  | 'app-frame-ancestors'
+  | 'app-frame-nav-escape';
 
 export const ALL_RUNTIME_RULE_IDS: RuntimeRuleId[] = [
   'json-schema-dialect',
@@ -114,6 +122,13 @@ export const ALL_RUNTIME_RULE_IDS: RuntimeRuleId[] = [
   'dcr-still-advertised',
   'auth-metadata-missing-iss',
   'legacy-sse-transport',
+  'app-invalid-resource-uri',
+  'app-missing-mime-profile',
+  'app-missing-ui-extension',
+  'app-unsafe-csp',
+  'app-invalid-domain',
+  'app-frame-ancestors',
+  'app-frame-nav-escape',
 ];
 
 /**
@@ -271,7 +286,29 @@ export const ALL_AUDIT_RULE_IDS: AuditRuleId[] = [
   'SEC_TOOL_PIN_MISMATCH',
 ];
 
-/** Any violation id — static pattern, runtime probe category, plugin rule, SDK migration rule, security rule, or client audit rule. */
+/**
+ * MCP Apps (`@modelcontextprotocol/ext-apps`) validation rules (added in 0.18.0:
+ * 100% deterministic, zero Chromium). Shared across static TS/JS/Py/HTML scans
+ * and live `mcp-vet probe` (`RuntimeRuleId` equivalents).
+ */
+export type AppRuleId =
+  | 'MCP_APP_INVALID_RESOURCE_URI'
+  | 'MCP_APP_MISSING_MIME_PROFILE'
+  | 'MCP_APP_UNSAFE_CSP'
+  | 'MCP_APP_INVALID_DOMAIN'
+  | 'MCP_APP_FRAME_ANCESTORS'
+  | 'MCP_APP_FRAME_NAV_ESCAPE';
+
+export const ALL_APP_RULE_IDS: AppRuleId[] = [
+  'MCP_APP_INVALID_RESOURCE_URI',
+  'MCP_APP_MISSING_MIME_PROFILE',
+  'MCP_APP_UNSAFE_CSP',
+  'MCP_APP_INVALID_DOMAIN',
+  'MCP_APP_FRAME_ANCESTORS',
+  'MCP_APP_FRAME_NAV_ESCAPE',
+];
+
+/** Any violation id: static pattern, runtime probe category, plugin rule, SDK migration rule, security rule, client audit rule, or MCP App rule. */
 export type ViolationId =
   | PatternId
   | RuntimeRuleId
@@ -279,7 +316,8 @@ export type ViolationId =
   | PySdkRuleId
   | TsSdkRuleId
   | SecurityRuleId
-  | AuditRuleId;
+  | AuditRuleId
+  | AppRuleId;
 
 /**
  * A normalized syntactic token emitted by a language analyzer. Every analyzer
@@ -426,6 +464,15 @@ export interface Token {
    * `registerTool` / `registerPrompt` / `registerResource`.
    */
   variadicReg?: boolean;
+  /**
+   * MCP Apps (`@modelcontextprotocol/ext-apps`) semantic tag emitted by AST
+   * analyzers and consumed by `src/apps.ts`.
+   */
+  appKind?: 'resource-uri' | 'mime-type' | 'csp-origin' | 'domain' | 'nav-escape';
+  /** Optional field/context label for `appKind` (e.g. `connectDomains`, `missing-mimeType`). */
+  appField?: string;
+  /** True when a string token came from a TemplateExpression containing HTML. */
+  appHtml?: boolean;
 }
 
 export interface Finding {

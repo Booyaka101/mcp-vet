@@ -83,6 +83,11 @@ export const AGENT_PLUGINS_ISSUE_77_URL =
 export const AGENT_PLUGINS_ISSUE_76_URL =
   'https://github.com/agentplugins/agent-plugins-spec/issues/76';
 
+/** MCP Apps (@modelcontextprotocol/ext-apps) extension overview and GHSA-h9j8-vj8g-v3gg advisory. */
+export const EXT_APPS_SPEC_URL = 'https://modelcontextprotocol.io/extensions/apps/overview';
+export const GHSA_H9J8_URL =
+  'https://github.com/modelcontextprotocol/ext-apps/security/advisories/GHSA-h9j8-vj8g-v3gg';
+
 /**
  * 2026-07-28 changes that are real but NOT reliably detectable by static token
  * analysis — surfaced to the user so the tool is honest about its scope rather

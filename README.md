@@ -851,6 +851,22 @@ See https://modelcontextprotocol.io/specification/2026-07-28/basic/security_best
 
 `audit` supports `--spec-version <2025-11-25|2026-07-28>`, `--timeout <ms>`, `--only <rules>`, `--disable <rules>`, `--config <path>`, `--no-security`, `--fail-on <breaking|any|none>`, `--json`, `--sarif [file]`, `--color` / `--no-color`, and `--quiet`. It also reads `.mcpvetrc.json` (`failOn`, `security`, `only`, `disable`) when present, expands `${env:VAR}` and `${VAR}` placeholders at `--probe` time without leaking secret values, and skips `disabled: true` entries without triggering false pin removal alerts.
 
+## MCP Apps validation (`MCP_APP_*`, added in 0.18.0)
+
+`mcp-vet` validates MCP Apps (`@modelcontextprotocol/ext-apps`) deterministically with zero Chromium across both static source/HTML scans and live `mcp-vet probe` runs:
+
+| Static ID | `probe` ID | Tier | Fires when |
+| --- | --- | --- | --- |
+| `MCP_APP_INVALID_RESOURCE_URI` | `app-invalid-resource-uri` | `BREAKING` / `ERROR` | `_meta.ui.resourceUri` (or `registerAppResource` URI) does not start with `ui://` (for example bare `https://` or relative paths, ext-apps#671) |
+| `MCP_APP_MISSING_MIME_PROFILE` | `app-missing-mime-profile` | `BREAKING` / `ERROR` | `ui://` resource registration or `resources/read` response omits `text/html;profile=mcp-app` (plain `text/html` fails to render) |
+| (probe only) | `app-missing-ui-extension` | `WARN` | Server exposes tools with `_meta.ui.resourceUri` but omits `capabilities.extensions['io.modelcontextprotocol/ui']` in `initialize` or `server/discover` |
+| `MCP_APP_UNSAFE_CSP` | `app-unsafe-csp` | `BREAKING`/`ERROR` or `DEPRECATED`/`WARN` | `_meta.ui.csp` (`connectDomains`, `resourceDomains`, `frameDomains`, `baseUriDomains`) includes wildcards (`*`, `https://*`, error tier) or non-loopback `http://` origins (warn tier; loopback `localhost`/`127.0.0.0/8`/`[::1]` allowed) |
+| `MCP_APP_INVALID_DOMAIN` | `app-invalid-domain` | `BREAKING` / `ERROR` | `_meta.ui.domain` is not a bare hostname or `<sha256[:32]>.claudemcpcontent.com` sandbox origin (catches URL schemes, paths, trailing slashes, ports, and wildcards) |
+| `MCP_APP_FRAME_ANCESTORS` | `app-frame-ancestors` | `BREAKING` / `ERROR` | Served UI HTML includes `<meta http-equiv="Content-Security-Policy" content="...frame-ancestors...">`, blocking host iframe embedding |
+| `MCP_APP_FRAME_NAV_ESCAPE` | `app-frame-nav-escape` | `DEPRECATED` / `WARN` | MCP App HTML, inline `<script>`, or TSX view uses frame navigation escape sinks (`window.location =`, `location.href =`, `location.replace`, `location.assign`, or `history.pushState`/`replaceState` with non-`#` targets, GHSA-h9j8-vj8g-v3gg) |
+
+Precision guards keep non-MCP projects clean: TS/JS/Python `_meta.ui` checks only run in MCP contexts (files importing `@modelcontextprotocol/*`, `mcp`, `fastmcp`, or declaring `ui://` / `io.modelcontextprotocol/ui`), and standalone `.html` files are scanned only when paired with `ui://` references, `ext-apps` usage, or explicit `--apps`. During `mcp-vet probe`, unique `ui://` URIs across `tools/list` are deduplicated before calling `resources/read`. Pass `--no-apps` (or set `"apps": false` in `.mcpvetrc.json`) to disable MCP App checks.
+
 ## Where mcp-vet fits (and where it doesn't)
 
 **The probe half is not novel, and this README won't pretend otherwise.** Other
@@ -908,7 +924,7 @@ Globs `**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}`, `**/*.py`, and `**/SKILL.md` (when
 | `--sarif [file]` | write a SARIF 2.1.0 report (default `mcp-vet.sarif`) for GitHub code scanning |
 | `--out-dir <dir>` | where to write `mcp-vet-report.md` / `mcp-vet-results.json` (default: cwd) |
 | `--no-files` | don't write the markdown/json report files |
-| `--only <ids>` | only run these rule ids, comma/space separated (spec, `PY_SDK_V1_*`, `TS_SDK_V1_*`, or `SEC_*`) |
+| `--only <ids>` | only run these rule ids, comma/space separated (spec, `PY_SDK_V1_*`, `TS_SDK_V1_*`, `SEC_*`, or `MCP_APP_*`) |
 | `--disable <ids>` | skip these rule ids |
 | `--fail-on <level>` | non-zero exit on `breaking` (default), `any`, or `none` |
 | `--fix` | auto-apply the safe mechanical fixes in place (currently `-32002` → `-32602`) |
@@ -923,6 +939,8 @@ Globs `**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}`, `**/*.py`, and `**/SKILL.md` (when
 | `--ts-sdk <mode>` | TypeScript SDK v1→v2 migration rules: `auto` (default; reads the declared `@modelcontextprotocol` packages), `v1`, or `v2` |
 | `--no-ts-sdk` | disable the `TS_SDK_V1_*` rule group entirely (pre-0.14.0 output) |
 | `--no-security` | disable the `SEC_*` prompt-injection, tool-poisoning, and hidden-Unicode checks |
+| `--apps` | force MCP App HTML scanning on standalone `.html` files in the target directory |
+| `--no-apps` | disable the `MCP_APP_*` MCP Apps (`@modelcontextprotocol/ext-apps`) validation checks |
 | `--config <path>` | path to a config file (see below) |
 | `--color` / `--no-color` | force or disable colored output |
 | `--quiet` | suppress the human-readable terminal report |
@@ -958,12 +976,13 @@ Drop a `.mcpvetrc.json` (or `mcp-vet.config.json`) in your project root; CLI fla
   "pythonFallback": true,
   "pySdk": "auto",
   "tsSdk": "auto",
-  "security": true
+  "security": true,
+  "apps": true
 }
 ```
 
 `only` / `disable` accept any rule id, including the `PY_SDK_V1_*`,
-`TS_SDK_V1_*`, and `SEC_*` groups. A JSON Schema for the file ships as
+`TS_SDK_V1_*`, `SEC_*`, and `MCP_APP_*` groups. A JSON Schema for the file ships as
 [`schema/mcpvetrc.schema.json`](schema/mcpvetrc.schema.json) — point `$schema`
 at it for editor autocomplete.
 
@@ -1126,7 +1145,7 @@ const result = scan(['./src'], {
 console.log(result.tsSdkStatus); // { mode, evaluated, v1?, half?, undetermined }
 ```
 
-Also exported: `renderJson` / `renderMarkdown` / `renderSarif` / `reportAuditTerminal`, the rule registries `RULES` / `PY_SDK_RULES` / `TS_SDK_RULES` / `PLUGIN_RULES` / `RUNTIME_RULES` / `SECURITY_RULES` / `AUDIT_RULES`, `SECURITY_BEST_PRACTICES_URL`, the client-audit & pinning APIs (`auditClients`, `discoverClientConfigCandidates`, `DEFAULT_PIN_FILE`, `PIN_MUTABLE_FIELDS`, `canonicalJson`, `extractCanonicalTool`, `hashToolDefinition`, `loadPinFile`, `savePinFile`, `verifyToolPins`, `ClientAuditError`, `PinFileError`), the detectors `detectMcpSdk` / `detectTsSdk` / `classifySpecifier` / `npmRangeFloor` / `clearSdkDetectionCache`, the security and URL helpers `inspectTextSecurity` / `inspectToolMetadata` / `inspectHiddenUnicodeLines` / `inspectCrossServerShadowing` / `detectConfigSecretLiteral` / `detectUrlSecretLiterals` / `detectArgsSecretLiterals` / `redactSecretsInText` / `sanitizeExcerpt` / `remoteUrlIssue` / `isLoopbackHost`, and the `Finding` / `PatternId` / `PySdkRuleId` / `TsSdkRuleId` / `SecurityRuleId` / `AuditRuleId` / `ViolationId` / `PySdkMode` / `TsSdkMode` / `Severity` / `Confidence` types (plus `ALL_SECURITY_RULE_IDS` and `ALL_AUDIT_RULE_IDS`).
+Also exported: `renderJson` / `renderMarkdown` / `renderSarif` / `reportAuditTerminal`, the rule registries `RULES` / `PY_SDK_RULES` / `TS_SDK_RULES` / `PLUGIN_RULES` / `RUNTIME_RULES` / `SECURITY_RULES` / `AUDIT_RULES` / `APP_RULES`, `SECURITY_BEST_PRACTICES_URL`, `EXT_APPS_SPEC_URL`, `GHSA_H9J8_URL`, the client-audit & pinning APIs (`auditClients`, `discoverClientConfigCandidates`, `DEFAULT_PIN_FILE`, `PIN_MUTABLE_FIELDS`, `canonicalJson`, `extractCanonicalTool`, `hashToolDefinition`, `loadPinFile`, `savePinFile`, `verifyToolPins`, `ClientAuditError`, `PinFileError`), the detectors `detectMcpSdk` / `detectTsSdk` / `classifySpecifier` / `npmRangeFloor` / `clearSdkDetectionCache`, the MCP Apps validators (`isValidUiResourceUri`, `isValidMcpAppMimeType`, `classifyCspOrigin`, `validateCspConfig`, `validateAppDomain`, `inspectAppHtml`, `applyAppRules`, `inspectProbeApps`), the security and URL helpers `inspectTextSecurity` / `inspectToolMetadata` / `inspectHiddenUnicodeLines` / `inspectCrossServerShadowing` / `detectConfigSecretLiteral` / `detectUrlSecretLiterals` / `detectArgsSecretLiterals` / `redactSecretsInText` / `sanitizeExcerpt` / `remoteUrlIssue` / `isLoopbackHost`, and the `Finding` / `PatternId` / `PySdkRuleId` / `TsSdkRuleId` / `SecurityRuleId` / `AuditRuleId` / `AppRuleId` / `ViolationId` / `PySdkMode` / `TsSdkMode` / `Severity` / `Confidence` types (plus `ALL_SECURITY_RULE_IDS`, `ALL_AUDIT_RULE_IDS`, and `ALL_APP_RULE_IDS`).
 
 ## Requirements
 
@@ -1138,7 +1157,7 @@ Also exported: `renderJson` / `renderMarkdown` / `renderSarif` / `reportAuditTer
 ```bash
 npm install      # installs deps and builds (via prepare)
 npm run build    # tsc -> dist/ + copies the Python script
-npm test         # builds, then runs the Node.js built-in test runner (235 tests)
+npm test         # builds, then runs the Node.js built-in test runner (250 tests)
 ```
 
 Test fixtures live in `test/fixtures/` (dirty TS + Python servers including `dirty/` with one instance of every final-changelog pattern, a `clean/` server with zero violations, `negatives/` true-negatives incl. the plain-OAuth pair locking the auth-rule context gate, an `auth/` worked example + its migrated twin, an `sse/` directory covering the deprecated HTTP+SSE transport in both SDKs plus the hand-rolled two-endpoint shape, a `confidence/` gradient, and `suppress/` cases). Runtime-probe fixtures live in `test/probe-fixtures/` — minimal stdio + Streamable-HTTP MCP servers: one returning draft-07 schemas, one requiring the initialize handshake, one fully migrated 2026-07-28-native (stateless + `server/discover` + `-32602`), a `server-partial.mjs` with one deliberate migration defect per mode (`legacy-error-code` / `no-discover` / `bad-discover`), the HTTP fixture's `auth-legacy` / `auth-migrated` modes serving RFC 8414 metadata for the two auth checks, and `server-poisoned.mjs` covering `SEC_TOOL_POISONING`, `SEC_HIDDEN_UNICODE`, and `SEC_SENSITIVE_PATH_EXFIL`.

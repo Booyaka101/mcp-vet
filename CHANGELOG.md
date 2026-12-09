@@ -4,6 +4,24 @@ All notable changes to `mcp-vet` are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0]
+
+### Added
+
+- Deterministic, zero-Chromium MCP Apps (`@modelcontextprotocol/ext-apps`) validation shared across static source/HTML scanning and live `mcp-vet probe` via `src/apps.ts`.
+- New static `AppRuleId` registry (`APP_RULES` in `src/rules.ts`) and `RuntimeRuleId` equivalents (`RUNTIME_RULES` in `src/rules.ts`), linked to `EXT_APPS_SPEC_URL` and `GHSA_H9J8_URL` (`src/constants.ts`):
+  - `MCP_APP_INVALID_RESOURCE_URI` / `app-invalid-resource-uri` (`BREAKING` / `ERROR`): flags `_meta.ui.resourceUri` values and `registerAppResource` URIs that do not start with `ui://` (ext-apps#671).
+  - `MCP_APP_MISSING_MIME_PROFILE` / `app-missing-mime-profile` (`BREAKING` / `ERROR`): flags `ui://` resource registrations and `resources/read` payloads missing `text/html;profile=mcp-app`.
+  - `app-missing-ui-extension` (`WARN`, probe): flags servers exposing `_meta.ui.resourceUri` tools whose `initialize` or `server/discover` capabilities omit `extensions['io.modelcontextprotocol/ui']`.
+  - `MCP_APP_UNSAFE_CSP` / `app-unsafe-csp`: flags wildcards (`*`, `https://*`) at `BREAKING`/`ERROR` tier and non-loopback `http://` origins at `DEPRECATED`/`WARN` tier across `_meta.ui.csp` (`connectDomains`, `resourceDomains`, `frameDomains`, `baseUriDomains`), while allowing loopback hosts (`localhost`, `127.0.0.0/8`, `[::1]`).
+  - `MCP_APP_INVALID_DOMAIN` / `app-invalid-domain` (`BREAKING` / `ERROR`): validates `_meta.ui.domain` against bare hostnames and `<sha256[:32]>.claudemcpcontent.com` sandbox origins, catching scheme, path, trailing-slash, port, and wildcard typos.
+  - `MCP_APP_FRAME_ANCESTORS` / `app-frame-ancestors` (`BREAKING` / `ERROR`): flags `<meta http-equiv="Content-Security-Policy" content="...frame-ancestors...">` tags inside served MCP App HTML.
+  - `MCP_APP_FRAME_NAV_ESCAPE` / `app-frame-nav-escape` (`DEPRECATED` / `WARN`): detects `GHSA-h9j8-vj8g-v3gg` frame navigation escape sinks (`window.location =`, `location.href =`, `location.replace`, `location.assign`, and `history.pushState`/`replaceState` with non-`#` targets) across MCP App HTML, inline scripts, and TSX views, with `app.openLink` / hash-routing remediation.
+- Precision guards so non-MCP projects stay clean: TS/JS/Python `_meta.ui` rules require MCP context (`@modelcontextprotocol/*`, `mcp`, `fastmcp`, `ui://`, or `io.modelcontextprotocol/ui`), and standalone `.html` files are scanned only when paired with `ui://` references, `ext-apps` usage, or explicit `--apps`.
+- Live `probeServer()` integration in `src/probe.ts` that validates tool `_meta.ui`, checks server `capabilities.extensions['io.modelcontextprotocol/ui']`, and deduplicates `resources/read` calls across tools sharing a `ui://` URI.
+- `--apps` / `--no-apps` CLI flags, `"apps": false` config toggle (`schema/mcpvetrc.schema.json`), `--only` / `--disable` / inline suppression support (`src/suppress.ts`), SARIF/Markdown/terminal integration (`src/reporters.ts`), and public helper exports (`src/index.ts`).
+- Fixture and test coverage in `test/apps-fixtures/`, `test/probe-fixtures/server-apps.mjs`, `test/probe-fixtures/server-http.mjs`, and `test/apps.test.mjs`.
+
 ## [0.17.3]
 
 ### Changed

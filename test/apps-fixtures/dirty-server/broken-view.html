@@ -1,0 +1,19 @@
+<!doctype html>
+<html>
+<head>
+  <meta content="default-src 'self'; frame-ancestors 'self' https://host.example" http-equiv="Content-Security-Policy">
+</head>
+<body>
+  <script>
+    // window.location = 'https://ignored-comment.example';
+    /* location.href = 'https://ignored-block-comment.example'; */
+    const url = 'https://example.com';
+    location.href = '/escape';
+    location.replace(url);
+    window.location.assign('/next');
+    history.pushState({}, '', '/step-2');
+    history.replaceState({}, '', url);
+    history.pushState({}, '', '#safe-hash');
+  </script>
+</body>
+</html>
