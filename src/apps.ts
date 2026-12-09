@@ -46,7 +46,7 @@ const CSP_ARRAY_FIELDS = new Set([
 
 const HTML_HINT_RE = /<(?:!doctype\s+html|html|head|meta|script|body)\b/i;
 const META_TAG_RE = /<meta\b([^>]*)>/gi;
-const SCRIPT_TAG_RE = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
+const SCRIPT_OPEN_RE = /<script\b([^>]*)>/gi;
 const EXT_APPS_HTML_RE =
   /@modelcontextprotocol\/ext-apps|\bui:\/\/[^\s"'`<>]+|io\.modelcontextprotocol\/ui|\bui\/initialize\b/i;
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
@@ -542,6 +542,58 @@ function formatHtmlBefore(
   return cleanSnippet(sourceLines ?? lines, startLine + lineIdx);
 }
 
+function stripHtmlCommentsPreservingOffsets(html: string): string {
+  if (!html.includes('<!--')) return html;
+  const out = html.split('');
+  let i = 0;
+  while (i < html.length) {
+    const start = html.indexOf('<!--', i);
+    if (start === -1) break;
+    const end = html.indexOf('-->', start + 4);
+    const stop = end === -1 ? html.length : end + 3;
+    for (let j = start; j < stop; j++) {
+      if (out[j] !== '\r' && out[j] !== '\n') out[j] = ' ';
+    }
+    i = stop;
+  }
+  return out.join('');
+}
+
+function extractScriptTags(html: string): { attrs: string; body: string; bodyStartOffset: number }[] {
+  const results: { attrs: string; body: string; bodyStartOffset: number }[] = [];
+  const lower = html.toLowerCase();
+  SCRIPT_OPEN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = SCRIPT_OPEN_RE.exec(html)) !== null) {
+    const bodyStart = m.index + m[0].length;
+    let searchFrom = bodyStart;
+    let closeIdx = -1;
+    let afterClose = -1;
+    while (searchFrom < lower.length) {
+      const idx = lower.indexOf('</script', searchFrom);
+      if (idx === -1) break;
+      const next = lower[idx + 8];
+      if (next === '>' || next === ' ' || next === '\t' || next === '\n' || next === '\r' || next === '/') {
+        const gt = lower.indexOf('>', idx + 8);
+        if (gt !== -1) {
+          closeIdx = idx;
+          afterClose = gt + 1;
+          break;
+        }
+      }
+      searchFrom = idx + 8;
+    }
+    if (closeIdx === -1) break;
+    results.push({
+      attrs: m[1] ?? '',
+      body: html.slice(bodyStart, closeIdx),
+      bodyStartOffset: bodyStart,
+    });
+    SCRIPT_OPEN_RE.lastIndex = afterClose;
+  }
+  return results;
+}
+
 /**
  * Inspect an HTML document (standalone `.html`, inline HTML string, or live
  * `resources/read` HTML) for `MCP_APP_FRAME_ANCESTORS` and `MCP_APP_FRAME_NAV_ESCAPE`.
@@ -552,7 +604,7 @@ export function inspectAppHtml(html: string, opts: AppHtmlOptions): Finding[] {
   const startLine = opts.startLine ?? 1;
   const startColumn = opts.startColumn ?? 1;
   const { lines, starts } = buildLineIndex(html);
-  const cleanedHtml = html.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\r\n]/g, ' '));
+  const cleanedHtml = stripHtmlCommentsPreservingOffsets(html);
   const findings: Finding[] = [];
 
   if (enabled.has('MCP_APP_FRAME_ANCESTORS')) {
@@ -583,16 +635,14 @@ export function inspectAppHtml(html: string, opts: AppHtmlOptions): Finding[] {
   }
 
   if (enabled.has('MCP_APP_FRAME_NAV_ESCAPE')) {
-    SCRIPT_TAG_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = SCRIPT_TAG_RE.exec(cleanedHtml)) !== null) {
-      const typeAttr = parseHtmlAttr(m[1], 'type')?.trim().toLowerCase();
+    for (const tag of extractScriptTags(cleanedHtml)) {
+      const typeAttr = parseHtmlAttr(tag.attrs, 'type')?.trim().toLowerCase();
       if (typeAttr && typeAttr !== 'text/javascript' && typeAttr !== 'application/javascript' && typeAttr !== 'module') {
         continue;
       }
-      if (!m[2]?.trim()) continue;
-      const bodyStartOffset = m.index + m[0].indexOf('>') + 1;
-      for (const hit of findScriptNavEscapes(stripJsCommentsPreservingOffsets(m[2]))) {
+      if (!tag.body.trim()) continue;
+      const bodyStartOffset = tag.bodyStartOffset;
+      for (const hit of findScriptNavEscapes(stripJsCommentsPreservingOffsets(tag.body))) {
         const absOffset = bodyStartOffset + hit.offset;
         const lineIdx = offsetToLineIdx(starts, absOffset);
         const col = (lineIdx === 0 ? startColumn - 1 : 0) + (absOffset - starts[lineIdx]) + 1;

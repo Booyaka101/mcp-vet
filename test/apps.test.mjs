@@ -161,6 +161,14 @@ test('inspectAppHtml flags frame-ancestors and non-hash nav escapes while ignori
   assert.equal(findings[1].line, 11);
   assert.equal(findings[1].severity, 'DEPRECATED');
   assert.equal(findings[2].line, 13);
+
+  const nonStdEndAndComments = `${'<!-- '.repeat(2000)}<script>window.location = "https://bad.example";</script\t\n bar>`;
+  const edgeFindings = inspectAppHtml(nonStdEndAndComments, { file: 'edge.html', mode: 'scan' });
+  assert.equal(edgeFindings.length, 0);
+  const stdAndAttrEnd = `${'<!-- c -->'.repeat(1000)}<script>window.location = "https://bad.example";</script\t\n bar>`;
+  const hit = inspectAppHtml(stdAndAttrEnd, { file: 'edge2.html', mode: 'scan' });
+  assert.equal(hit.length, 1);
+  assert.equal(hit[0].patternId, 'MCP_APP_FRAME_NAV_ESCAPE');
 });
 
 test('APP_RULES and app RuntimeRuleIds carry valid metadata and no /draft/ docUrls', () => {
