@@ -1331,7 +1331,7 @@ export const SECURITY_RULES: Record<SecurityRuleId, SecurityRuleMeta> = {
     label: 'prompt-injection or cross-tool poisoning directive',
     severity: 'BREAKING',
     explanation:
-      'Contains prompt-override tags (`<IMPORTANT>`, `<system>`), instruction-override phrases ("ignore previous instructions"), user-concealment directives, or imperative cross-tool redirection instructing the model to pass outputs into another tool.',
+      'Contains prompt-override tags (such as IMPORTANT or system directive tags), instruction-override phrases telling the model to disregard prior instructions, user-concealment directives, or imperative cross-tool redirection instructing the model to pass outputs into another tool.',
     after:
       'Describe only what the tool or skill does, its inputs, and its outputs; remove hidden override tags, user-concealment directives, and cross-tool redirections.',
     docUrl: SECURITY_BEST_PRACTICES_URL,
