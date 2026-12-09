@@ -21,10 +21,11 @@ const {
   validateCspConfig,
   validateAppDomain,
   inspectAppHtml,
+  inspectProbeApps,
 } = require('../dist/apps.js');
 const { APP_RULES, RUNTIME_RULES } = require('../dist/rules.js');
 const { ALL_APP_RULE_IDS } = require('../dist/types.js');
-const { renderSarif } = require('../dist/reporters.js');
+const { renderSarif, renderMarkdown } = require('../dist/reporters.js');
 
 function runScan(args, env = {}) {
   const res = spawnSync(process.execPath, [cli, ...args, '--no-files', '--no-color'], {
@@ -290,6 +291,30 @@ test('scan supports --no-apps, config apps:false, --only/--disable, inline suppr
   const driverIds = sarif.runs[0].tool.driver.rules.map((r) => r.id);
   assert.ok(driverIds.includes('MCP_APP_INVALID_DOMAIN'));
   assert.ok(!driverIds.includes('MCP_APP_UNSAFE_CSP'), 'unfired app rule omitted from SARIF driver');
+
+  const md = renderMarkdown({ findings: only.findings });
+  assert.match(md, /MCP_APP_INVALID_DOMAIN/);
+
+  const gh = runScan([dirtyDir, '--only', 'MCP_APP_INVALID_DOMAIN', '--github-annotations', '--quiet']);
+  assert.match(gh.stdout, /^::error .*MCP_APP_INVALID_DOMAIN/m);
+});
+
+test('inspectProbeApps records graceful notes when resources/read fails or returns empty contents', async () => {
+  const res = await inspectProbeApps({
+    targetLabel: 'mock-server',
+    tools: [
+      { name: 't1', _meta: { ui: { resourceUri: 'ui://app/missing.html' } } },
+      { name: 't2', _meta: { ui: { resourceUri: 'ui://app/empty.html' } } },
+    ],
+    serverCapabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } },
+    readResource: async (uri) =>
+      uri.includes('missing')
+        ? { error: { code: -32602, message: 'not found' } }
+        : { result: { contents: [] } },
+  });
+  assert.deepEqual(res.findings, []);
+  assert.ok(res.notes.some((n) => n.includes('returned error -32602')));
+  assert.ok(res.notes.some((n) => n.includes('returned empty contents')));
 });
 
 // ---------------------------------------------------------------------------

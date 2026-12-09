@@ -24,7 +24,7 @@ import { detectMcpSdk, detectTsSdk, SdkDetection, TsSdkDetection } from './sdk-d
 import { inspectTextSecurity, inspectHiddenUnicodeLines } from './security';
 import {
   applyAppRules,
-  hasAppPairingTokens,
+  hasAppContext,
   inspectAppHtml,
   isAppHtmlPaired,
 } from './apps';
@@ -413,7 +413,7 @@ export function scan(roots: string[], opts: ScanOptions): ScanResult {
     source: NonNullable<Finding['source']>,
   ) => {
     if (!appsActive) return;
-    if (hasAppPairingTokens(tokens)) hasSiblingAppPairing = true;
+    if (hasAppContext(tokens, 'pairing')) hasSiblingAppPairing = true;
     pushFindings(
       lines,
       applyAppRules(f.rel, lines, tokens, {

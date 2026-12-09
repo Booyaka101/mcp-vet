@@ -1,5 +1,5 @@
 /**
- * Shared deterministic MCP Apps (`@modelcontextprotocol/ext-apps`) validator —
+ * Shared deterministic MCP Apps (`@modelcontextprotocol/ext-apps`) validator:
  * zero Chromium, zero LLM calls.
  *
  * Used by both static source/HTML scanning (`src/scanner.ts`) and live wire
@@ -14,11 +14,10 @@ import {
   Confidence,
   Finding,
   RuntimeRuleId,
-  Severity,
   Token,
 } from './types';
 import { APP_RULES, RUNTIME_RULES } from './rules';
-import { isLoopbackHost, sanitizeExcerpt } from './config-utils';
+import { isLoopbackHost, sanitizeExcerpt, snippet as rawSnippet } from './config-utils';
 import { isPlainObject } from './schema-dialect';
 
 export type AppSeverityMode = 'scan' | 'probe';
@@ -48,18 +47,15 @@ const CSP_ARRAY_FIELDS = new Set([
 const HTML_HINT_RE = /<(?:!doctype\s+html|html|head|meta|script|body)\b/i;
 const META_TAG_RE = /<meta\b([^>]*)>/gi;
 const SCRIPT_TAG_RE = /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi;
-const EXT_APPS_HTML_RE = /@modelcontextprotocol\/ext-apps|\bui:\/\/[^\s"'`<>]+|io\.modelcontextprotocol\/ui|\bui\/initialize\b/i;
+const EXT_APPS_HTML_RE =
+  /@modelcontextprotocol\/ext-apps|\bui:\/\/[^\s"'`<>]+|io\.modelcontextprotocol\/ui|\bui\/initialize\b/i;
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const SHA256_PREFIX_RE = /^[0-9a-f]{32}$/i;
 
 const extAppsProjectCache = new Map<string, boolean>();
 
-function snippet(lines: string[], line: number): string {
-  const idx = line - 1;
-  const out: string[] = [];
-  if (lines[idx] !== undefined) out.push(`${line}: ${sanitizeExcerpt(lines[idx]).trim()}`);
-  if (lines[idx + 1] !== undefined) out.push(`${line + 1}: ${sanitizeExcerpt(lines[idx + 1]).trim()}`);
-  return out.join('\n');
+function cleanSnippet(lines: string[], line: number): string {
+  return sanitizeExcerpt(rawSnippet(lines, line));
 }
 
 function buildLineIndex(text: string): { lines: string[]; starts: number[] } {
@@ -90,11 +86,6 @@ function offsetToLineIdx(starts: number[], offset: number): number {
   return lo;
 }
 
-function mapSeverity(tier: 'error' | 'warn', mode: AppSeverityMode): Severity {
-  if (mode === 'probe') return tier === 'error' ? 'ERROR' : 'WARN';
-  return tier === 'error' ? 'BREAKING' : 'DEPRECATED';
-}
-
 interface BuildFindingOptions {
   mode: AppSeverityMode;
   file: string;
@@ -111,40 +102,30 @@ interface BuildFindingOptions {
 
 function buildAppFinding(ruleId: AppRuleId, opts: BuildFindingOptions): Finding {
   const tier = opts.tier ?? (ruleId === 'MCP_APP_FRAME_NAV_ESCAPE' ? 'warn' : 'error');
-  const confidence = opts.confidence ?? 'high';
-  if (opts.mode === 'probe') {
-    const rt = RUNTIME_RULES[APP_TO_RUNTIME[ruleId]];
-    return {
-      file: opts.file,
-      line: opts.line,
-      ...(opts.column !== undefined ? { column: opts.column } : {}),
-      ...(opts.endColumn !== undefined ? { endColumn: opts.endColumn } : {}),
-      patternId: rt.id,
-      patternLabel: rt.label,
-      severity: mapSeverity(tier, 'probe'),
-      confidence,
-      explanation: `${opts.detail} — ${rt.explanation}`,
-      docUrl: rt.docUrl,
-      before: opts.before,
-      after: rt.after,
-    };
-  }
-  const rule = APP_RULES[ruleId];
+  const meta =
+    opts.mode === 'probe' ? RUNTIME_RULES[APP_TO_RUNTIME[ruleId]] : APP_RULES[ruleId];
   return {
     file: opts.file,
     line: opts.line,
     ...(opts.column !== undefined ? { column: opts.column } : {}),
     ...(opts.endColumn !== undefined ? { endColumn: opts.endColumn } : {}),
-    patternId: rule.id,
-    patternLabel: rule.label,
-    severity: mapSeverity(tier, 'scan'),
-    confidence,
-    explanation: `${opts.detail} — ${rule.explanation}`,
-    docUrl: rule.docUrl,
+    patternId: meta.id,
+    patternLabel: meta.label,
+    severity:
+      opts.mode === 'probe'
+        ? tier === 'error'
+          ? 'ERROR'
+          : 'WARN'
+        : tier === 'error'
+          ? 'BREAKING'
+          : 'DEPRECATED',
+    confidence: opts.confidence ?? 'high',
+    explanation: `${opts.detail}: ${meta.explanation}`,
+    docUrl: meta.docUrl,
     before: opts.before,
-    after: rule.after,
-    ...(opts.absPath ? { absPath: opts.absPath } : {}),
-    ...(opts.source ? { source: opts.source } : {}),
+    after: meta.after,
+    ...(opts.mode === 'scan' && opts.absPath ? { absPath: opts.absPath } : {}),
+    ...(opts.mode === 'scan' && opts.source ? { source: opts.source } : {}),
   };
 }
 
@@ -156,8 +137,7 @@ function buildAppFinding(ruleId: AppRuleId, opts: BuildFindingOptions): Finding 
 export function isValidUiResourceUri(uri: string): boolean {
   if (typeof uri !== 'string') return false;
   const trimmed = uri.trim();
-  if (!trimmed.startsWith('ui://')) return false;
-  return /^ui:\/\/[^\s/]+(?:\/[^\s]*)?$/.test(trimmed);
+  return trimmed.startsWith('ui://') && /^ui:\/\/[^\s/]+(?:\/[^\s]*)?$/.test(trimmed);
 }
 
 /** True when `mimeType` is `text/html` with parameter `profile=mcp-app`. */
@@ -167,8 +147,7 @@ export function isValidMcpAppMimeType(mimeType: string): boolean {
     .split(';')
     .map((p) => p.trim().toLowerCase())
     .filter(Boolean);
-  if (parts[0] !== 'text/html') return false;
-  return parts.slice(1).some((p) => p === 'profile=mcp-app' || p === 'profile="mcp-app"');
+  return parts[0] === 'text/html' && parts.slice(1).some((p) => p === 'profile=mcp-app' || p === 'profile="mcp-app"');
 }
 
 export interface CspOriginIssue {
@@ -230,9 +209,7 @@ export function validateCspConfig(csp: unknown): CspIssue[] {
     for (const entry of val) {
       if (typeof entry !== 'string') continue;
       const issue = classifyCspOrigin(entry);
-      if (issue) {
-        issues.push({ field, origin: entry, tier: issue.tier, reason: issue.reason });
-      }
+      if (issue) issues.push({ field, origin: entry, tier: issue.tier, reason: issue.reason });
     }
   }
   return issues;
@@ -285,29 +262,31 @@ export function projectDeclaresExtApps(startDir: string): boolean {
       return cached;
     }
     visited.push(dir);
-    const pkgPath = path.join(dir, 'package.json');
-    try {
-      if (fs.statSync(pkgPath).isFile()) {
-        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-        const hit = [pkg.dependencies, pkg.devDependencies, pkg.peerDependencies].some(
-          (deps) => deps && typeof deps === 'object' && '@modelcontextprotocol/ext-apps' in deps,
-        );
-        for (const v of visited) extAppsProjectCache.set(v, hit);
-        return hit;
+    for (const [fileName, testFn] of [
+      [
+        'package.json',
+        (raw: string) => {
+          const pkg = JSON.parse(raw);
+          return [pkg.dependencies, pkg.devDependencies, pkg.peerDependencies].some(
+            (deps) => deps && typeof deps === 'object' && '@modelcontextprotocol/ext-apps' in deps,
+          );
+        },
+      ],
+      [
+        'pyproject.toml',
+        (raw: string) => /["'](?:mcp[-_]ext[-_]apps|ext[-_]apps)["']/i.test(raw),
+      ],
+    ] as const) {
+      try {
+        const candidate = path.join(dir, fileName);
+        if (fs.statSync(candidate).isFile()) {
+          const hit = testFn(fs.readFileSync(candidate, 'utf8'));
+          for (const v of visited) extAppsProjectCache.set(v, hit);
+          return hit;
+        }
+      } catch {
+        /* ignore */
       }
-    } catch {
-      /* ignore */
-    }
-    const pyPath = path.join(dir, 'pyproject.toml');
-    try {
-      if (fs.statSync(pyPath).isFile()) {
-        const text = fs.readFileSync(pyPath, 'utf8');
-        const hit = /["'](?:mcp[-_]ext[-_]apps|ext[-_]apps)["']/i.test(text);
-        for (const v of visited) extAppsProjectCache.set(v, hit);
-        return hit;
-      }
-    } catch {
-      /* ignore */
     }
     const parent = path.dirname(dir);
     if (parent === dir) break;
@@ -317,51 +296,26 @@ export function projectDeclaresExtApps(startDir: string): boolean {
   return false;
 }
 
-export function hasMcpAppServerContext(tokens: Token[]): boolean {
-  for (const t of tokens) {
-    if (
-      t.importModule &&
-      (t.value.startsWith('@modelcontextprotocol/') || /^(?:mcp|fastmcp)(?:\.|$)/.test(t.value))
-    ) {
-      return true;
+export function hasAppContext(
+  tokens: Token[],
+  mode: 'server' | 'ext-apps' | 'pairing',
+  absPath?: string,
+): boolean {
+  const matched = tokens.some((t) => {
+    if (t.importModule) {
+      return mode === 'server'
+        ? t.value.startsWith('@modelcontextprotocol/') || /^(?:mcp|fastmcp)(?:\.|$)/.test(t.value)
+        : t.value.startsWith('@modelcontextprotocol/ext-apps');
     }
-    if (
-      t.kind === 'string' &&
-      !t.importModule &&
-      (t.value.startsWith('ui://') ||
-        t.value === 'io.modelcontextprotocol/ui' ||
-        t.value.includes('text/html;profile=mcp-app'))
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export function hasExtAppsContext(tokens: Token[], absPath?: string): boolean {
-  for (const t of tokens) {
-    if (t.importModule && t.value.startsWith('@modelcontextprotocol/ext-apps')) return true;
-    if (
-      t.kind === 'string' &&
-      !t.importModule &&
-      (t.value.startsWith('ui://') ||
-        t.value === 'io.modelcontextprotocol/ui' ||
-        t.value.includes('text/html;profile=mcp-app'))
-    ) {
-      return true;
-    }
-  }
-  return absPath ? projectDeclaresExtApps(path.dirname(absPath)) : false;
-}
-
-export function hasAppPairingTokens(tokens: Token[]): boolean {
-  return tokens.some(
-    (t) =>
-      (t.importModule && t.value.startsWith('@modelcontextprotocol/ext-apps')) ||
-      (t.kind === 'string' &&
-        !t.importModule &&
-        (t.value.startsWith('ui://') || t.value === 'io.modelcontextprotocol/ui')),
-  );
+    if (t.kind !== 'string') return false;
+    return (
+      t.value.startsWith('ui://') ||
+      t.value === 'io.modelcontextprotocol/ui' ||
+      (mode !== 'pairing' && t.value.includes('text/html;profile=mcp-app'))
+    );
+  });
+  if (matched) return true;
+  return mode === 'ext-apps' && Boolean(absPath && projectDeclaresExtApps(path.dirname(absPath)));
 }
 
 export function isAppHtmlPaired(
@@ -370,22 +324,17 @@ export function isAppHtmlPaired(
   hasSiblingPairing: boolean,
   forceHtml: boolean,
 ): boolean {
-  if (forceHtml || hasSiblingPairing) return true;
-  if (projectDeclaresExtApps(path.dirname(absPath))) return true;
-  return EXT_APPS_HTML_RE.test(htmlText);
+  return (
+    forceHtml ||
+    hasSiblingPairing ||
+    projectDeclaresExtApps(path.dirname(absPath)) ||
+    EXT_APPS_HTML_RE.test(htmlText)
+  );
 }
 
 // ---------------------------------------------------------------------------
 // Shared HTML & inline-script validator (static HTML, inline strings, probe)
 // ---------------------------------------------------------------------------
-
-function blankPreservingNewlines(slice: string): string {
-  return slice.replace(/[^\r\n]/g, ' ');
-}
-
-function stripHtmlCommentsPreservingOffsets(html: string): string {
-  return html.replace(/<!--[\s\S]*?-->/g, (m) => blankPreservingNewlines(m));
-}
 
 /**
  * Replace JS `//` and `/* * /` comments with spaces while preserving string/
@@ -399,7 +348,6 @@ function stripJsCommentsPreservingOffsets(code: string): string {
   while (i < code.length) {
     const ch = code[i];
     const next = code[i + 1];
-
     if (state === 'line') {
       if (ch === '\n' || ch === '\r') {
         state = 'code';
@@ -408,10 +356,7 @@ function stripJsCommentsPreservingOffsets(code: string): string {
         out.push(' ');
       }
       i++;
-      continue;
-    }
-
-    if (state === 'block') {
+    } else if (state === 'block') {
       if (ch === '*' && next === '/') {
         out.push('  ');
         i += 2;
@@ -420,10 +365,7 @@ function stripJsCommentsPreservingOffsets(code: string): string {
         out.push(ch === '\n' || ch === '\r' ? ch : ' ');
         i++;
       }
-      continue;
-    }
-
-    if (state === 'sq' || state === 'dq' || state === 'bt') {
+    } else if (state === 'sq' || state === 'dq' || state === 'bt') {
       out.push(ch);
       if (ch === '\\' && i + 1 < code.length) {
         out.push(next);
@@ -434,47 +376,37 @@ function stripJsCommentsPreservingOffsets(code: string): string {
         state = 'code';
       }
       i++;
-      continue;
-    }
-
-    if (ch === '/' && next === '/') {
+    } else if (ch === '/' && next === '/') {
       out.push('  ');
       i += 2;
       state = 'line';
-      continue;
-    }
-    if (ch === '/' && next === '*') {
+    } else if (ch === '/' && next === '*') {
       out.push('  ');
       i += 2;
       state = 'block';
-      continue;
+    } else {
+      if (ch === "'") state = 'sq';
+      else if (ch === '"') state = 'dq';
+      else if (ch === '`') state = 'bt';
+      out.push(ch);
+      i++;
     }
-    if (ch === "'") state = 'sq';
-    else if (ch === '"') state = 'dq';
-    else if (ch === '`') state = 'bt';
-    out.push(ch);
-    i++;
   }
-
   return out.join('');
 }
 
 function parseHtmlAttr(attrs: string, name: string): string | null {
-  const re = new RegExp(
-    `(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`,
-    'i',
-  );
+  const re = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
   const m = re.exec(attrs);
-  if (!m) return null;
-  return m[1] ?? m[2] ?? m[3] ?? '';
+  return m ? (m[1] ?? m[2] ?? m[3] ?? '') : null;
 }
 
 function splitCallArgs(rawArgs: string): string[] {
   const args: string[] = [];
   let cur = '';
-  let depthParen = 0;
-  let depthBrace = 0;
-  let depthBracket = 0;
+  let paren = 0;
+  let brace = 0;
+  let bracket = 0;
   let quote: "'" | '"' | '`' | null = null;
 
   for (let i = 0; i < rawArgs.length; i++) {
@@ -488,18 +420,14 @@ function splitCallArgs(rawArgs: string): string[] {
       if (ch === quote) quote = null;
       continue;
     }
-    if (ch === "'" || ch === '"' || ch === '`') {
-      quote = ch;
-      cur += ch;
-      continue;
-    }
-    if (ch === '(') depthParen++;
-    else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
-    else if (ch === '{') depthBrace++;
-    else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
-    else if (ch === '[') depthBracket++;
-    else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
-    else if (ch === ',' && depthParen === 0 && depthBrace === 0 && depthBracket === 0) {
+    if (ch === "'" || ch === '"' || ch === '`') quote = ch;
+    else if (ch === '(') paren++;
+    else if (ch === ')') paren = Math.max(0, paren - 1);
+    else if (ch === '{') brace++;
+    else if (ch === '}') brace = Math.max(0, brace - 1);
+    else if (ch === '[') bracket++;
+    else if (ch === ']') bracket = Math.max(0, bracket - 1);
+    else if (ch === ',' && paren === 0 && brace === 0 && bracket === 0) {
       args.push(cur.trim());
       cur = '';
       continue;
@@ -523,11 +451,8 @@ function extractBalancedParenArgs(code: string, openParenIdx: number): string | 
       if (ch === quote) quote = null;
       continue;
     }
-    if (ch === "'" || ch === '"' || ch === '`') {
-      quote = ch;
-      continue;
-    }
-    if (ch === '(') depth++;
+    if (ch === "'" || ch === '"' || ch === '`') quote = ch;
+    else if (ch === '(') depth++;
     else if (ch === ')') {
       depth--;
       if (depth === 0) return code.slice(openParenIdx + 1, i);
@@ -550,37 +475,32 @@ function isHashOrEmptyTargetExpr(expr: string): boolean {
   return false;
 }
 
-interface NavEscapeMatch {
-  offset: number;
-  length: number;
-  sink: string;
-}
-
-function findScriptNavEscapes(code: string): NavEscapeMatch[] {
-  const matches: NavEscapeMatch[] = [];
+function findScriptNavEscapes(code: string): { offset: number; length: number; sink: string }[] {
+  const matches: { offset: number; length: number; sink: string }[] = [];
   const isMemberPrefixed = (idx: number) => code.slice(0, idx).trimEnd().endsWith('.');
 
   const assignRe =
     /\b(?:(?:window|self|globalThis|document|top|parent)\s*\.\s*location|(?:\b(?:window|self|globalThis|document|top|parent)\s*\.\s*)?location\s*\.\s*(?:href|pathname|search))\s*=(?!=)/g;
   let m: RegExpExecArray | null;
   while ((m = assignRe.exec(code)) !== null) {
-    if (isMemberPrefixed(m.index)) continue;
-    matches.push({ offset: m.index, length: m[0].length, sink: m[0].replace(/\s+/g, ' ').trim() });
+    if (!isMemberPrefixed(m.index)) {
+      matches.push({ offset: m.index, length: m[0].length, sink: m[0].replace(/\s+/g, ' ').trim() });
+    }
   }
 
   const locCallRe =
     /\b(?:(?:window|self|globalThis|document|top|parent)\s*\.\s*)?location\s*\.\s*(?:replace|assign)\s*\(/g;
   while ((m = locCallRe.exec(code)) !== null) {
-    if (isMemberPrefixed(m.index)) continue;
-    matches.push({ offset: m.index, length: m[0].length, sink: `${m[0].replace(/\s+/g, '').slice(0, -1)}(...)` });
+    if (!isMemberPrefixed(m.index)) {
+      matches.push({ offset: m.index, length: m[0].length, sink: `${m[0].replace(/\s+/g, '').slice(0, -1)}(...)` });
+    }
   }
 
   const histCallRe =
     /\b(?:(?:window|self|globalThis)\s*\.\s*)?history\s*\.\s*(?:pushState|replaceState)\s*\(/g;
   while ((m = histCallRe.exec(code)) !== null) {
     if (isMemberPrefixed(m.index)) continue;
-    const openIdx = m.index + m[0].length - 1;
-    const rawArgs = extractBalancedParenArgs(code, openIdx);
+    const rawArgs = extractBalancedParenArgs(code, m.index + m[0].length - 1);
     if (rawArgs === null) continue;
     const args = splitCallArgs(rawArgs);
     if (args.length < 3 || isHashOrEmptyTargetExpr(args[2])) continue;
@@ -591,8 +511,7 @@ function findScriptNavEscapes(code: string): NavEscapeMatch[] {
     });
   }
 
-  matches.sort((a, b) => a.offset - b.offset);
-  return matches;
+  return matches.sort((a, b) => a.offset - b.offset);
 }
 
 export interface AppHtmlOptions {
@@ -620,7 +539,7 @@ function formatHtmlBefore(
     const clipped = clean.length > 140 ? clean.slice(0, 137) + '...' : clean;
     return `${sanitizeExcerpt(subject)}: "${clipped}"`;
   }
-  return snippet(sourceLines ?? lines, startLine + lineIdx);
+  return cleanSnippet(sourceLines ?? lines, startLine + lineIdx);
 }
 
 /**
@@ -633,16 +552,15 @@ export function inspectAppHtml(html: string, opts: AppHtmlOptions): Finding[] {
   const startLine = opts.startLine ?? 1;
   const startColumn = opts.startColumn ?? 1;
   const { lines, starts } = buildLineIndex(html);
-  const cleanedHtml = stripHtmlCommentsPreservingOffsets(html);
+  const cleanedHtml = html.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\r\n]/g, ' '));
   const findings: Finding[] = [];
 
   if (enabled.has('MCP_APP_FRAME_ANCESTORS')) {
     META_TAG_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = META_TAG_RE.exec(cleanedHtml)) !== null) {
-      const attrs = m[1];
-      const httpEquiv = parseHtmlAttr(attrs, 'http-equiv');
-      const content = parseHtmlAttr(attrs, 'content');
+      const httpEquiv = parseHtmlAttr(m[1], 'http-equiv');
+      const content = parseHtmlAttr(m[1], 'content');
       if (!httpEquiv || httpEquiv.trim().toLowerCase() !== 'content-security-policy') continue;
       if (!content || !/\bframe-ancestors\b/i.test(content)) continue;
       const lineIdx = offsetToLineIdx(starts, m.index);
@@ -656,7 +574,6 @@ export function inspectAppHtml(html: string, opts: AppHtmlOptions): Finding[] {
           endColumn: col + Math.min(m[0].length, Math.max(1, lines[lineIdx].length - (m.index - starts[lineIdx]))),
           detail: 'HTML <meta http-equiv="Content-Security-Policy"> sets frame-ancestors',
           tier: 'error',
-          confidence: 'high',
           before: formatHtmlBefore(lines, lineIdx, startLine, opts.subject, m[0], opts.sourceLines),
           absPath: opts.absPath,
           source: opts.source,
@@ -669,21 +586,13 @@ export function inspectAppHtml(html: string, opts: AppHtmlOptions): Finding[] {
     SCRIPT_TAG_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = SCRIPT_TAG_RE.exec(cleanedHtml)) !== null) {
-      const attrs = m[1];
-      const body = m[2];
-      const typeAttr = parseHtmlAttr(attrs, 'type')?.trim().toLowerCase();
-      if (
-        typeAttr &&
-        typeAttr !== 'text/javascript' &&
-        typeAttr !== 'application/javascript' &&
-        typeAttr !== 'module'
-      ) {
+      const typeAttr = parseHtmlAttr(m[1], 'type')?.trim().toLowerCase();
+      if (typeAttr && typeAttr !== 'text/javascript' && typeAttr !== 'application/javascript' && typeAttr !== 'module') {
         continue;
       }
-      if (!body || !body.trim()) continue;
+      if (!m[2]?.trim()) continue;
       const bodyStartOffset = m.index + m[0].indexOf('>') + 1;
-      const cleanedBody = stripJsCommentsPreservingOffsets(body);
-      for (const hit of findScriptNavEscapes(cleanedBody)) {
+      for (const hit of findScriptNavEscapes(stripJsCommentsPreservingOffsets(m[2]))) {
         const absOffset = bodyStartOffset + hit.offset;
         const lineIdx = offsetToLineIdx(starts, absOffset);
         const col = (lineIdx === 0 ? startColumn - 1 : 0) + (absOffset - starts[lineIdx]) + 1;
@@ -696,7 +605,6 @@ export function inspectAppHtml(html: string, opts: AppHtmlOptions): Finding[] {
             endColumn: col + hit.length,
             detail: `frame navigation escape sink "${hit.sink}"`,
             tier: 'warn',
-            confidence: 'high',
             before: formatHtmlBefore(
               lines,
               lineIdx,
@@ -734,136 +642,55 @@ export function applyAppRules(
   opts: ApplyAppOptions,
 ): Finding[] {
   if (opts.enabled.size === 0) return [];
-  const hasMcp = opts.force || hasMcpAppServerContext(tokens);
-  if (!hasMcp) return [];
-  const hasExtApps = opts.force || hasExtAppsContext(tokens, opts.absPath);
+  if (!opts.force && !hasAppContext(tokens, 'server')) return [];
+  const hasExtApps = Boolean(opts.force) || hasAppContext(tokens, 'ext-apps', opts.absPath);
 
   const findings: Finding[] = [];
   const seen = new Set<string>();
-  const add = (f: Finding) => {
+  const push = (f: Finding) => {
     const key = `${f.line}|${f.column ?? 0}|${f.patternId}`;
     if (seen.has(key)) return;
     seen.add(key);
     findings.push(f);
   };
+  const emitToken = (ruleId: AppRuleId, t: Token, detail: string, tier?: 'error' | 'warn') => {
+    if (!opts.enabled.has(ruleId)) return;
+    push(
+      buildAppFinding(ruleId, {
+        mode: 'scan',
+        file: relPath,
+        line: t.line,
+        column: t.col,
+        endColumn: t.col !== undefined ? t.col + t.value.length : undefined,
+        detail,
+        tier,
+        before: cleanSnippet(lines, t.line),
+        absPath: opts.absPath,
+        source: opts.source,
+      }),
+    );
+  };
 
   for (const t of tokens) {
-    if (t.appKind === 'resource-uri' && opts.enabled.has('MCP_APP_INVALID_RESOURCE_URI')) {
-      if (!isValidUiResourceUri(t.value)) {
-        add(
-          buildAppFinding('MCP_APP_INVALID_RESOURCE_URI', {
-            mode: 'scan',
-            file: relPath,
-            line: t.line,
-            column: t.col,
-            endColumn: t.col !== undefined ? t.col + t.value.length : undefined,
-            detail: `_meta.ui.resourceUri "${t.value}" must start with ui://`,
-            tier: 'error',
-            confidence: 'high',
-            before: snippet(lines, t.line),
-            absPath: opts.absPath,
-            source: opts.source,
-          }),
-        );
-      }
-    } else if (t.appKind === 'mime-type' && opts.enabled.has('MCP_APP_MISSING_MIME_PROFILE')) {
+    if (t.appKind === 'resource-uri' && !isValidUiResourceUri(t.value)) {
+      emitToken('MCP_APP_INVALID_RESOURCE_URI', t, `_meta.ui.resourceUri "${t.value}" must start with ui://`, 'error');
+    } else if (t.appKind === 'mime-type') {
       if (t.appField === 'missing-mimeType') {
-        add(
-          buildAppFinding('MCP_APP_MISSING_MIME_PROFILE', {
-            mode: 'scan',
-            file: relPath,
-            line: t.line,
-            column: t.col,
-            endColumn: t.col !== undefined ? t.col + t.value.length : undefined,
-            detail: 'ui:// resource response omits mimeType "text/html;profile=mcp-app"',
-            tier: 'error',
-            confidence: 'high',
-            before: snippet(lines, t.line),
-            absPath: opts.absPath,
-            source: opts.source,
-          }),
-        );
+        emitToken('MCP_APP_MISSING_MIME_PROFILE', t, 'ui:// resource response omits mimeType "text/html;profile=mcp-app"', 'error');
       } else if (!isValidMcpAppMimeType(t.value)) {
-        add(
-          buildAppFinding('MCP_APP_MISSING_MIME_PROFILE', {
-            mode: 'scan',
-            file: relPath,
-            line: t.line,
-            column: t.col,
-            endColumn: t.col !== undefined ? t.col + t.value.length : undefined,
-            detail: `ui:// resource mimeType "${t.value}" is missing ";profile=mcp-app"`,
-            tier: 'error',
-            confidence: 'high',
-            before: snippet(lines, t.line),
-            absPath: opts.absPath,
-            source: opts.source,
-          }),
-        );
+        emitToken('MCP_APP_MISSING_MIME_PROFILE', t, `ui:// resource mimeType "${t.value}" is missing ";profile=mcp-app"`, 'error');
       }
-    } else if (t.appKind === 'csp-origin' && opts.enabled.has('MCP_APP_UNSAFE_CSP')) {
+    } else if (t.appKind === 'csp-origin') {
       const issue = classifyCspOrigin(t.value);
-      if (issue) {
-        add(
-          buildAppFinding('MCP_APP_UNSAFE_CSP', {
-            mode: 'scan',
-            file: relPath,
-            line: t.line,
-            column: t.col,
-            endColumn: t.col !== undefined ? t.col + t.value.length : undefined,
-            detail: `${t.appField ?? 'csp'} contains ${issue.reason}`,
-            tier: issue.tier,
-            confidence: 'high',
-            before: snippet(lines, t.line),
-            absPath: opts.absPath,
-            source: opts.source,
-          }),
-        );
-      }
-    } else if (t.appKind === 'domain' && opts.enabled.has('MCP_APP_INVALID_DOMAIN')) {
+      if (issue) emitToken('MCP_APP_UNSAFE_CSP', t, `${t.appField ?? 'csp'} contains ${issue.reason}`, issue.tier);
+    } else if (t.appKind === 'domain') {
       const reason = validateAppDomain(t.value);
-      if (reason) {
-        add(
-          buildAppFinding('MCP_APP_INVALID_DOMAIN', {
-            mode: 'scan',
-            file: relPath,
-            line: t.line,
-            column: t.col,
-            endColumn: t.col !== undefined ? t.col + t.value.length : undefined,
-            detail: reason,
-            tier: 'error',
-            confidence: 'high',
-            before: snippet(lines, t.line),
-            absPath: opts.absPath,
-            source: opts.source,
-          }),
-        );
-      }
-    } else if (
-      t.appKind === 'nav-escape' &&
-      hasExtApps &&
-      opts.enabled.has('MCP_APP_FRAME_NAV_ESCAPE')
-    ) {
-      add(
-        buildAppFinding('MCP_APP_FRAME_NAV_ESCAPE', {
-          mode: 'scan',
-          file: relPath,
-          line: t.line,
-          column: t.col,
-          endColumn: t.col !== undefined ? t.col + t.value.length : undefined,
-          detail: `frame navigation escape sink "${t.value}"`,
-          tier: 'warn',
-          confidence: 'high',
-          before: snippet(lines, t.line),
-          absPath: opts.absPath,
-          source: opts.source,
-        }),
-      );
+      if (reason) emitToken('MCP_APP_INVALID_DOMAIN', t, reason, 'error');
+    } else if (t.appKind === 'nav-escape' && hasExtApps) {
+      emitToken('MCP_APP_FRAME_NAV_ESCAPE', t, `frame navigation escape sink "${t.value}"`, 'warn');
     }
 
-    if (
-      (t.appHtml || (t.kind === 'string' && !t.importModule)) &&
-      HTML_HINT_RE.test(t.value)
-    ) {
+    if ((t.appHtml || (t.kind === 'string' && !t.importModule)) && HTML_HINT_RE.test(t.value)) {
       for (const htmlFinding of inspectAppHtml(t.value, {
         file: relPath,
         absPath: opts.absPath,
@@ -874,7 +701,7 @@ export function applyAppRules(
         source: opts.source,
         sourceLines: lines,
       })) {
-        add(htmlFinding);
+        push(htmlFinding);
       }
     }
   }
@@ -954,35 +781,29 @@ export async function inspectProbeApps(
   const uniqueUris = new Set<string>();
   let sawUiTool = false;
 
+  const pushProbe = (ruleId: AppRuleId, detail: string, before: string, tier?: 'error' | 'warn') => {
+    findings.push(buildAppFinding(ruleId, { mode: 'probe', file: opts.targetLabel, line: 1, detail, before, tier }));
+  };
+
   const pushCspAndDomain = (subject: string, uiMeta: ExtractedUiMeta) => {
     for (const csp of uiMeta.cspCandidates) {
       for (const issue of validateCspConfig(csp)) {
-        findings.push(
-          buildAppFinding('MCP_APP_UNSAFE_CSP', {
-            mode: 'probe',
-            file: opts.targetLabel,
-            line: 1,
-            detail: `${subject} _meta.ui.csp.${issue.field} contains ${issue.reason}`,
-            tier: issue.tier,
-            confidence: 'high',
-            before: `${subject} _meta.ui.csp.${issue.field}: ${JSON.stringify(issue.origin)}`,
-          }),
+        pushProbe(
+          'MCP_APP_UNSAFE_CSP',
+          `${subject} _meta.ui.csp.${issue.field} contains ${issue.reason}`,
+          `${subject} _meta.ui.csp.${issue.field}: ${JSON.stringify(issue.origin)}`,
+          issue.tier,
         );
       }
     }
     for (const domain of uiMeta.domainCandidates) {
       const reason = validateAppDomain(domain);
       if (reason) {
-        findings.push(
-          buildAppFinding('MCP_APP_INVALID_DOMAIN', {
-            mode: 'probe',
-            file: opts.targetLabel,
-            line: 1,
-            detail: `${subject} _meta.ui.domain: ${reason}`,
-            tier: 'error',
-            confidence: 'high',
-            before: `${subject} _meta.ui.domain: ${JSON.stringify(domain)}`,
-          }),
+        pushProbe(
+          'MCP_APP_INVALID_DOMAIN',
+          `${subject} _meta.ui.domain: ${reason}`,
+          `${subject} _meta.ui.domain: ${JSON.stringify(domain)}`,
+          'error',
         );
       }
     }
@@ -997,16 +818,11 @@ export async function inspectProbeApps(
 
     const uri = uiMeta.resourceUri;
     if (typeof uri !== 'string' || !isValidUiResourceUri(uri)) {
-      findings.push(
-        buildAppFinding('MCP_APP_INVALID_RESOURCE_URI', {
-          mode: 'probe',
-          file: opts.targetLabel,
-          line: 1,
-          detail: `tool "${toolName}" _meta.ui.resourceUri (${JSON.stringify(uri)}) must start with ui://`,
-          tier: 'error',
-          confidence: 'high',
-          before: `tool "${toolName}" _meta.ui.resourceUri: ${JSON.stringify(uri)}`,
-        }),
+      pushProbe(
+        'MCP_APP_INVALID_RESOURCE_URI',
+        `tool "${toolName}" _meta.ui.resourceUri (${JSON.stringify(uri)}) must start with ui://`,
+        `tool "${toolName}" _meta.ui.resourceUri: ${JSON.stringify(uri)}`,
+        'error',
       );
     } else {
       uniqueUris.add(uri);
@@ -1040,7 +856,7 @@ export async function inspectProbeApps(
     try {
       resp = await opts.readResource(uri);
     } catch (err) {
-      notes.push(`ext-apps: resources/read(${uri}) failed — ${(err as Error).message}`);
+      notes.push(`ext-apps: resources/read(${uri}) failed: ${(err as Error).message}`);
       continue;
     }
     if (resp.error) {
@@ -1060,22 +876,15 @@ export async function inspectProbeApps(
       const itemUri = typeof item.uri === 'string' ? item.uri : uri;
       const mimeType = item.mimeType;
       if (typeof mimeType !== 'string' || !isValidMcpAppMimeType(mimeType)) {
-        findings.push(
-          buildAppFinding('MCP_APP_MISSING_MIME_PROFILE', {
-            mode: 'probe',
-            file: opts.targetLabel,
-            line: 1,
-            detail: `resource "${itemUri}" returned mimeType ${JSON.stringify(mimeType ?? null)} instead of "text/html;profile=mcp-app"`,
-            tier: 'error',
-            confidence: 'high',
-            before: `resources/read("${itemUri}") contents[].mimeType: ${JSON.stringify(mimeType ?? null)}`,
-          }),
+        pushProbe(
+          'MCP_APP_MISSING_MIME_PROFILE',
+          `resource "${itemUri}" returned mimeType ${JSON.stringify(mimeType ?? null)} instead of "text/html;profile=mcp-app"`,
+          `resources/read("${itemUri}") contents[].mimeType: ${JSON.stringify(mimeType ?? null)}`,
+          'error',
         );
       }
       const itemUiMeta = extractUiMeta(item._meta);
-      if (itemUiMeta) {
-        pushCspAndDomain(`resource "${itemUri}"`, itemUiMeta);
-      }
+      if (itemUiMeta) pushCspAndDomain(`resource "${itemUri}"`, itemUiMeta);
       const html = decodeResourceHtml(item);
       if (html) {
         findings.push(

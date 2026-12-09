@@ -641,24 +641,17 @@ function dialectFinding(
   field: 'inputSchema' | 'outputSchema',
   issue: DialectIssue,
 ): Finding {
-  const rule = RUNTIME_RULES['json-schema-dialect'];
   const evidence =
     issue.kind === 'explicit'
       ? `tool "${toolName}" ${field}: $schema = ${issue.schemaValue} (${issue.dialect})`
       : `tool "${toolName}" ${field}: no $schema, uses ${issue.keywords!.join('; ')}`;
-  return {
-    file: targetLabel,
-    line: 1,
-    patternId: rule.id,
-    patternLabel: rule.label,
-    severity: rule.severity,
-    // an explicit old $schema is deterministic; keyword inference is heuristic
-    confidence: issue.kind === 'explicit' ? 'high' : 'medium',
-    explanation: rule.explanation,
-    docUrl: rule.docUrl,
-    before: evidence,
-    after: rule.after,
-  };
+  // an explicit old $schema is deterministic; keyword inference is heuristic
+  return runtimeFinding(
+    'json-schema-dialect',
+    targetLabel,
+    evidence,
+    issue.kind === 'explicit' ? 'high' : 'medium',
+  );
 }
 
 export function targetLabel(target: ProbeTarget): string {

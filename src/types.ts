@@ -94,7 +94,7 @@ export type RuntimeRuleId =
   | 'auth-metadata-missing-iss'
   // added in 0.10.4 — the deprecated HTTP+SSE transport (SEP-2596)
   | 'legacy-sse-transport'
-  // added in 0.18.0 — MCP Apps (@modelcontextprotocol/ext-apps) runtime validation
+  // added in 0.18.0: MCP Apps (@modelcontextprotocol/ext-apps) runtime validation
   | 'app-invalid-resource-uri'
   | 'app-missing-mime-profile'
   | 'app-missing-ui-extension'
@@ -287,7 +287,7 @@ export const ALL_AUDIT_RULE_IDS: AuditRuleId[] = [
 ];
 
 /**
- * MCP Apps (`@modelcontextprotocol/ext-apps`) validation rules (added in 0.18.0 —
+ * MCP Apps (`@modelcontextprotocol/ext-apps`) validation rules (added in 0.18.0:
  * 100% deterministic, zero Chromium). Shared across static TS/JS/Py/HTML scans
  * and live `mcp-vet probe` (`RuntimeRuleId` equivalents).
  */
@@ -308,7 +308,7 @@ export const ALL_APP_RULE_IDS: AppRuleId[] = [
   'MCP_APP_FRAME_NAV_ESCAPE',
 ];
 
-/** Any violation id — static pattern, runtime probe category, plugin rule, SDK migration rule, security rule, client audit rule, or MCP App rule. */
+/** Any violation id: static pattern, runtime probe category, plugin rule, SDK migration rule, security rule, client audit rule, or MCP App rule. */
 export type ViolationId =
   | PatternId
   | RuntimeRuleId

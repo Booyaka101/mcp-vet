@@ -533,7 +533,7 @@ export const RUNTIME_RULES: Record<RuntimeRuleId, RuntimeRuleMeta> = {
     docUrl: DEPRECATED_REGISTRY_URL,
   },
 
-  // --- added in 0.18.0 — MCP Apps (@modelcontextprotocol/ext-apps) runtime checks ---
+  // --- added in 0.18.0: MCP Apps (@modelcontextprotocol/ext-apps) runtime checks ---
 
   'app-invalid-resource-uri': {
     id: 'app-invalid-resource-uri',
@@ -1490,7 +1490,7 @@ export interface AppRuleMeta {
 }
 
 /**
- * MCP Apps (`@modelcontextprotocol/ext-apps`) validation rules (added in 0.18.0 —
+ * MCP Apps (`@modelcontextprotocol/ext-apps`) validation rules (added in 0.18.0:
  * 100% deterministic, zero Chromium). Static severities map to BREAKING /
  * DEPRECATED; `mcp-vet probe` maps them onto ERROR / WARN via `RUNTIME_RULES`.
  */
