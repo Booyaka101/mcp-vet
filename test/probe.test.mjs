@@ -10,6 +10,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -23,6 +24,7 @@ const cli = join(repoRoot, 'dist', 'cli.js');
 const fixtures = join(repoRoot, 'test', 'probe-fixtures');
 
 const { analyzeSchemaDialect } = require('../dist/schema-dialect.js');
+const { encodeRoutingHeaderValue, mcpNameForRequest } = require('../dist/probe.js');
 
 const BRIEF_DIALECT_FIX =
   'Set $schema to https://json-schema.org/draft/2020-12/schema and replace "definitions" with "$defs". If using TypeScript SDK, upgrade to @modelcontextprotocol/server and configure zod-to-json-schema for draft 2020-12.';
@@ -717,6 +719,144 @@ test('required-headers: unrelated RPC error (-32601) on mismatched Mcp-Method is
     );
   } finally {
     srv.kill();
+  }
+});
+
+test('required-headers: resources/read sends Mcp-Name matching params.uri (and base64-encodes non-ASCII) under 2026-07-28', async () => {
+  assert.equal(
+    encodeRoutingHeaderValue('mcp-vet://probe/nonexistent-resource'),
+    'mcp-vet://probe/nonexistent-resource',
+  );
+  assert.equal(
+    encodeRoutingHeaderValue('ui://charts/café.html'),
+    `=?base64?${Buffer.from('ui://charts/café.html', 'utf8').toString('base64')}?=`,
+  );
+  assert.equal(
+    encodeRoutingHeaderValue('=?base64?already?='),
+    `=?base64?${Buffer.from('=?base64?already?=', 'utf8').toString('base64')}?=`,
+  );
+  assert.equal(encodeRoutingHeaderValue(' padded '), '=?base64?IHBhZGRlZCA=?=');
+  assert.equal(mcpNameForRequest('tools/list', {}), undefined);
+  assert.equal(mcpNameForRequest('tools/call', { name: 'echo' }), 'echo');
+  assert.equal(mcpNameForRequest('prompts/get', { name: 'summarize' }), 'summarize');
+  assert.equal(mcpNameForRequest('resources/read', { uri: 'ui://app/view.html' }), 'ui://app/view.html');
+
+  const seenResourceHeaders = [];
+  const srv = createServer((req, res) => {
+    if (req.method !== 'POST') {
+      res.writeHead(404);
+      return res.end();
+    }
+    let body = '';
+    req.on('data', (d) => (body += d));
+    req.on('end', () => {
+      const msg = JSON.parse(body);
+      if (msg.method === 'resources/read') {
+        seenResourceHeaders.push({
+          uri: msg.params?.uri,
+          mcpMethod: req.headers['mcp-method'],
+          mcpName: req.headers['mcp-name'],
+          mcpProtocolVersion: req.headers['mcp-protocol-version'],
+        });
+      }
+      if (msg.method === 'tools/list') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              resultType: 'complete',
+              ttlMs: 60000,
+              cacheScope: 'private',
+              tools: [
+                {
+                  name: 'view_cafe',
+                  description: 'Render view.',
+                  inputSchema: { $schema: 'https://json-schema.org/draft/2020-12/schema', type: 'object' },
+                  _meta: { ui: { resourceUri: 'ui://charts/café.html' } },
+                },
+              ],
+            },
+          }),
+        );
+      }
+      if (msg.method === 'server/discover') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              resultType: 'complete',
+              supportedVersions: ['2026-07-28'],
+              capabilities: {
+                tools: {},
+                resources: {},
+                extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } },
+              },
+              serverInfo: { name: 'hdr-probe', version: '1.0.0' },
+              ttlMs: 60000,
+              cacheScope: 'private',
+            },
+          }),
+        );
+      }
+      if (msg.method === 'resources/read' && msg.params?.uri === 'ui://charts/café.html') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              resultType: 'complete',
+              contents: [
+                {
+                  uri: 'ui://charts/café.html',
+                  mimeType: 'text/html;profile=mcp-app',
+                  text: '<html><body>ok</body></html>',
+                },
+              ],
+            },
+          }),
+        );
+      }
+      if (msg.method === 'resources/read') {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        return res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32602, message: 'unknown resource' },
+          }),
+        );
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } }));
+    });
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    const res = await runProbeJson(['--spec-version', '2026-07-28', url]);
+    assert.equal(res.status, 0, `${res.stderr}\n${JSON.stringify(res.findings)}`);
+    assert.deepEqual(res.findings, []);
+    assert.deepEqual(seenResourceHeaders, [
+      {
+        uri: 'mcp-vet://probe/nonexistent-resource',
+        mcpMethod: 'resources/read',
+        mcpName: 'mcp-vet://probe/nonexistent-resource',
+        mcpProtocolVersion: '2026-07-28',
+      },
+      {
+        uri: 'ui://charts/café.html',
+        mcpMethod: 'resources/read',
+        mcpName: `=?base64?${Buffer.from('ui://charts/café.html', 'utf8').toString('base64')}?=`,
+        mcpProtocolVersion: '2026-07-28',
+      },
+    ]);
+  } finally {
+    srv.close();
   }
 });
 
