@@ -4,6 +4,13 @@ All notable changes to `mcp-vet` are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.1]
+
+### Fixed
+
+- Send `Mcp-Name` on `2026-07-28` Streamable HTTP `resources/read` calls (plus `tools/call` and `prompts/get` if issued) in `src/probe.ts`, using plain visible ASCII or `=?base64?<utf8-base64>?=` encoding (`encodeRoutingHeaderValue` / `mcpNameForRequest`), so strict `2026-07-28` servers do not reject `checkResourceErrorCode` or MCP Apps `ui://` resource checks with `-32020 HeaderMismatch`.
+- Update `CONFORMANCE_FIXTURES` in `src/conformance.ts` to emit the final `2026-07-28` namespaced `_meta` keys (`io.modelcontextprotocol/protocolVersion`, `io.modelcontextprotocol/clientInfo`, `io.modelcontextprotocol/clientCapabilities`), include `MCP-Protocol-Version: 2026-07-28` on `2026-07-28` fixture headers, and align `09-downgrade-refusal` headers with each step's body (`MCP-Protocol-Version: 2025-11-25` in step 1, and legacy `initialize` without `2026-07-28` routing headers in step 2).
+
 ## [0.18.0]
 
 ### Added
