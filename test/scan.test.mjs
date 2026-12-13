@@ -906,9 +906,36 @@ test('`mcp-vet fixtures <dir>` writes the conformance fixtures and checklist', (
   assert.match(checklist, /not a switch/i, 'spec-date nuance is explicit');
   const discover = JSON.parse(readFileSync(join(dir, '01-discover.json'), 'utf8'));
   assert.equal(discover.steps[0].send.body.method, 'server/discover');
-  assert.equal(discover.steps[0].send.body.params._meta.protocolVersion, '2026-07-28');
+  assert.equal(discover.steps[0].send.headers['MCP-Protocol-Version'], '2026-07-28');
+  assert.equal(discover.steps[0].send.headers['Mcp-Method'], 'server/discover');
+  assert.equal(
+    discover.steps[0].send.body.params._meta['io.modelcontextprotocol/protocolVersion'],
+    '2026-07-28',
+  );
+  assert.deepEqual(
+    discover.steps[0].send.body.params._meta['io.modelcontextprotocol/clientCapabilities'],
+    { tools: {} },
+  );
+  assert.deepEqual(
+    discover.steps[0].send.body.params._meta['io.modelcontextprotocol/clientInfo'],
+    { name: 'mcp-vet-conformance', version: '1.0.0' },
+  );
   const headers = JSON.parse(readFileSync(join(dir, '03-http-routing-headers.json'), 'utf8'));
+  assert.equal(headers.steps[0].send.headers['MCP-Protocol-Version'], '2026-07-28');
   assert.equal(headers.steps[0].send.headers['Mcp-Method'], 'tools/call');
+  assert.equal(headers.steps[0].send.headers['Mcp-Name'], 'echo');
+  const downgrade = JSON.parse(readFileSync(join(dir, '09-downgrade-refusal.json'), 'utf8'));
+  assert.equal(downgrade.steps[0].send.headers['MCP-Protocol-Version'], '2025-11-25');
+  assert.equal(
+    downgrade.steps[0].send.body.params._meta['io.modelcontextprotocol/protocolVersion'],
+    '2025-11-25',
+  );
+  assert.equal(downgrade.steps[1].send.headers['MCP-Protocol-Version'], undefined);
+  assert.equal(downgrade.steps[1].send.headers['Mcp-Method'], undefined);
+  assert.equal(downgrade.steps[1].send.body.params.clientInfo.name, 'mcp-vet-conformance');
+  assert.equal(listen.steps[0].send.headers['MCP-Protocol-Version'], '2026-07-28');
+  assert.equal(mrtr.steps[0].send.headers['MCP-Protocol-Version'], '2026-07-28');
+  assert.equal(mrtr.steps[0].send.headers['Mcp-Name'], 'book-flight');
   rmSync(dirname(dir), { recursive: true, force: true });
 });
 

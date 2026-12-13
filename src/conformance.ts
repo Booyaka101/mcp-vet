@@ -14,11 +14,16 @@ import { SPEC_URL } from './constants';
 const NEW_REV = '2026-07-28';
 const OLD_REV = '2025-11-25';
 
+const META_PROTOCOL_VERSION = 'io.modelcontextprotocol/protocolVersion';
+const META_CLIENT_INFO = 'io.modelcontextprotocol/clientInfo';
+const META_CLIENT_CAPABILITIES = 'io.modelcontextprotocol/clientCapabilities';
+const CLIENT_INFO = { name: 'mcp-vet-conformance', version: '1.0.0' };
+
 /** The per-request `_meta` that replaces the removed initialize handshake. */
 const META = {
-  protocolVersion: NEW_REV,
-  clientInfo: { name: 'mcp-vet-conformance', version: '1.0.0' },
-  capabilities: { tools: {} },
+  [META_PROTOCOL_VERSION]: NEW_REV,
+  [META_CLIENT_INFO]: CLIENT_INFO,
+  [META_CLIENT_CAPABILITIES]: { tools: {} },
 };
 
 export interface ConformanceStep {
@@ -44,8 +49,13 @@ const rpc = (id: number, method: string, params: Record<string, unknown> = {}) =
   params: { ...params, _meta: META },
 });
 
-const routingHeaders = (method: string, name?: string): Record<string, string> => ({
+const routingHeaders = (
+  method: string,
+  name?: string,
+  protocolVersion: string | null = NEW_REV,
+): Record<string, string> => ({
   'Content-Type': 'application/json',
+  ...(protocolVersion ? { 'MCP-Protocol-Version': protocolVersion } : {}),
   'Mcp-Method': method,
   ...(name ? { 'Mcp-Name': name } : {}),
 });
@@ -231,12 +241,12 @@ export const CONFORMANCE_FIXTURES: ConformanceFixture[] = [
     steps: [
       {
         send: {
-          headers: routingHeaders('tools/list'),
+          headers: routingHeaders('tools/list', undefined, OLD_REV),
           body: {
             jsonrpc: '2.0',
             id: 1,
             method: 'tools/list',
-            params: { _meta: { ...META, protocolVersion: OLD_REV } },
+            params: { _meta: { ...META, [META_PROTOCOL_VERSION]: OLD_REV } },
           },
         },
         expect:
@@ -246,12 +256,12 @@ export const CONFORMANCE_FIXTURES: ConformanceFixture[] = [
       },
       {
         send: {
-          headers: routingHeaders('initialize'),
+          headers: { 'Content-Type': 'application/json' },
           body: {
             jsonrpc: '2.0',
             id: 2,
             method: 'initialize',
-            params: { protocolVersion: OLD_REV, clientInfo: META.clientInfo, capabilities: {} },
+            params: { protocolVersion: OLD_REV, clientInfo: CLIENT_INFO, capabilities: {} },
           },
         },
         expect:

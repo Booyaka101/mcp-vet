@@ -278,6 +278,42 @@ function parseSse(body: string, id: number): JsonRpcResponse | null {
   return null;
 }
 
+/**
+ * Encode a 2026-07-28 Streamable HTTP routing header value. Plain visible ASCII
+ * without leading/trailing whitespace (and not itself shaped like the sentinel)
+ * is sent verbatim; anything else uses `=?base64?<utf8-base64>?=`.
+ */
+export function encodeRoutingHeaderValue(value: string): string {
+  if (isPlainHeaderValue(value)) return value;
+  return `=?base64?${Buffer.from(value, 'utf8').toString('base64')}?=`;
+}
+
+function isPlainHeaderValue(value: string): boolean {
+  if (value.length === 0) return true;
+  if (value.startsWith('=?base64?') && value.endsWith('?=')) return false;
+  if (/^\s|\s$/.test(value)) return false;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c < 0x20 || c > 0x7e) return false;
+  }
+  return true;
+}
+
+/**
+ * Derive the 2026-07-28 `Mcp-Name` header value for named requests:
+ * `params.name` on `tools/call` / `prompts/get`, `params.uri` on `resources/read`.
+ */
+export function mcpNameForRequest(method: string, params: unknown): string | undefined {
+  if (!isPlainObject(params)) return undefined;
+  if (method === 'resources/read' && typeof params.uri === 'string') {
+    return encodeRoutingHeaderValue(params.uri);
+  }
+  if ((method === 'tools/call' || method === 'prompts/get') && typeof params.name === 'string') {
+    return encodeRoutingHeaderValue(params.name);
+  }
+  return undefined;
+}
+
 function openHttp(
   url: string,
   specVersion: SpecVersion,
@@ -307,10 +343,12 @@ function openHttp(
     headers.accept = 'application/json, text/event-stream';
     if (sessionId) headers['mcp-session-id'] = sessionId;
     // 2026-07-28 Streamable HTTP requires Mcp-Method and MCP-Protocol-Version
-    // headers that mirror the JSON-RPC body.
+    // headers that mirror the JSON-RPC body, plus Mcp-Name on named calls.
     if (specVersion === '2026-07-28') {
       headers['mcp-method'] = method;
       headers['mcp-protocol-version'] = '2026-07-28';
+      const mcpName = mcpNameForRequest(method, payload.params);
+      if (mcpName !== undefined) headers['mcp-name'] = mcpName;
     }
     if (extraHeaders) for (const [k, v] of Object.entries(extraHeaders)) headers[k.toLowerCase()] = v;
     let res: Response;
