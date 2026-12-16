@@ -110,6 +110,7 @@ const server = createServer((req, res) => {
         token_endpoint: `${origin}/token`,
         registration_endpoint: `${origin}/register`,
         response_types_supported: ['code'],
+        code_challenge_methods_supported: ['S256'],
       };
       if (mode === 'auth-migrated') {
         metadata.client_id_metadata_document_supported = true;

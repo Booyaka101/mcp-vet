@@ -32,6 +32,10 @@ import {
   TS_SDK_MIGRATION_URL,
   EXT_APPS_SPEC_URL,
   GHSA_H9J8_URL,
+  AUTH_SPEC_URL,
+  AUTH_DISCOVERY_SPEC_URL,
+  AUTH_CLIENT_REG_SPEC_URL,
+  AUTH_SECURITY_SPEC_URL,
 } from './constants';
 
 interface RuleMeta {
@@ -511,13 +515,85 @@ export const RUNTIME_RULES: Record<RuntimeRuleId, RuntimeRuleMeta> = {
   },
   'auth-metadata-missing-iss': {
     id: 'auth-metadata-missing-iss',
-    label: 'authorization server metadata omits RFC 9207 iss support',
+    label: 'authorization server metadata omits issuer or RFC 9207 iss support',
     severity: 'WARN',
     explanation:
-      'The 2026-07-28 changelog (SEP-2468): "Authorization servers SHOULD include the `iss` parameter in authorization responses per RFC 9207, and MCP clients MUST validate a present `iss` against the recorded issuer before redeeming the authorization code." This authorization server metadata omits authorization_response_iss_parameter_supported, so clients cannot rely on the iss mix-up protection.',
+      'The 2026-07-28 spec requires the authorization server metadata `issuer` to match the discovered issuer URL (RFC 8414 §3.3) and states (SEP-2468): "Authorization servers SHOULD include the `iss` parameter in authorization responses per RFC 9207, and MCP clients MUST validate a present `iss` against the recorded issuer before redeeming the authorization code." This metadata omits or mismatches `issuer`, or omits authorization_response_iss_parameter_supported, so clients cannot rely on iss mix-up protection.',
     after:
-      'Include the iss parameter in authorization responses (RFC 9207) and advertise "authorization_response_iss_parameter_supported": true in the authorization server metadata.',
+      'Set "issuer" to match the authorization server URL, include the iss parameter in authorization responses (RFC 9207), and advertise "authorization_response_iss_parameter_supported": true in the authorization server metadata.',
     docUrl: SEP_2468_URL,
+  },
+  'auth-missing-resource-metadata': {
+    id: 'auth-missing-resource-metadata',
+    label: 'HTTP 401 protected MCP server missing RFC 9728 Protected Resource Metadata',
+    severity: 'ERROR',
+    explanation:
+      'MCP 2026-07-28 HTTP servers MUST implement OAuth 2.0 Protected Resource Metadata (RFC 9728) via `WWW-Authenticate: Bearer resource_metadata="..."` or `/.well-known/oauth-protected-resource`, returning a valid JSON document with a non-empty `authorization_servers` array. Without it, OAuth 2.1 MCP clients cannot discover the authorization server.',
+    after: [
+      'Return HTTP 401 with `WWW-Authenticate: Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp"`',
+      'and serve JSON `{ "resource": "https://api.example.com/mcp", "authorization_servers": ["https://auth.example.com"] }` at that URL.',
+    ].join('\n'),
+    docUrl: AUTH_DISCOVERY_SPEC_URL,
+  },
+  'auth-missing-pkce-s256': {
+    id: 'auth-missing-pkce-s256',
+    label: 'authorization server metadata missing PKCE S256 support',
+    severity: 'ERROR',
+    explanation:
+      'The 2026-07-28 MCP Authorization specification requires OAuth 2.1 PKCE with S256: MCP clients MUST verify `code_challenge_methods_supported` in authorization server metadata (including OpenID Connect Discovery) and MUST refuse to proceed if it is absent or omits "S256".',
+    after:
+      'Advertise `"code_challenge_methods_supported": ["S256"]` in the authorization server metadata and enforce S256 PKCE verification on authorization requests.',
+    docUrl: AUTH_SECURITY_SPEC_URL,
+  },
+  'auth-missing-cimd': {
+    id: 'auth-missing-cimd',
+    label: 'authorization server metadata omits Client ID Metadata Document (CIMD) support',
+    severity: 'WARN',
+    explanation:
+      'The 2026-07-28 MCP Authorization specification states that authorization servers and MCP clients SHOULD support OAuth Client ID Metadata Documents (`client_id_metadata_document_supported: true`) instead of relying on pre-registration or deprecated Dynamic Client Registration.',
+    after:
+      'Advertise `"client_id_metadata_document_supported": true` in the authorization server metadata and accept HTTPS-URL client_ids.',
+    docUrl: AUTH_CLIENT_REG_SPEC_URL,
+  },
+  'auth-unsupported-bearer-method': {
+    id: 'auth-unsupported-bearer-method',
+    label: 'protected resource metadata bearer_methods_supported excludes "header"',
+    severity: 'ERROR',
+    explanation:
+      'RFC 6750 and the 2026-07-28 MCP OAuth 2.1 Authorization specification require bearer access tokens to be sent via the HTTP Authorization request header. This Protected Resource Metadata document advertises `bearer_methods_supported` without `"header"`, preventing compliant clients from authenticating.',
+    after:
+      'Include `"header"` in `bearer_methods_supported` (for example: `"bearer_methods_supported": ["header"]`) in the RFC 9728 Protected Resource Metadata document.',
+    docUrl: AUTH_SPEC_URL,
+  },
+  'auth-scope-mismatch': {
+    id: 'auth-scope-mismatch',
+    label: 'WWW-Authenticate challenged scope not listed in scopes_supported',
+    severity: 'WARN',
+    explanation:
+      'The server returned a `WWW-Authenticate` challenge naming a scope that is not listed in Protected Resource Metadata `scopes_supported` (or authorization server `scopes_supported`). Clients requesting unlisted scopes may fail authorization or loop on step-up challenges.',
+    after:
+      'Advertise every scope challenged in `WWW-Authenticate` `scope="..."` inside `scopes_supported` in the Protected Resource Metadata (or authorization server metadata).',
+    docUrl: AUTH_SPEC_URL,
+  },
+  'auth-insufficient-scope-missing-scope': {
+    id: 'auth-insufficient-scope-missing-scope',
+    label: 'HTTP 403 insufficient_scope challenge omits scope parameter',
+    severity: 'WARN',
+    explanation:
+      'RFC 6750 and the 2026-07-28 MCP Authorization specification expect HTTP 403 `error="insufficient_scope"` step-up challenges to include a non-empty `scope="..."` parameter so clients know which elevated scopes to request.',
+    after:
+      'Return HTTP 403 with `WWW-Authenticate: Bearer error="insufficient_scope", scope="<required-scopes>", resource_metadata="<prm-url>"`.',
+    docUrl: AUTH_SPEC_URL,
+  },
+  'auth-insecure-resource-metadata': {
+    id: 'auth-insecure-resource-metadata',
+    label: 'WWW-Authenticate resource_metadata URL uses plain http:// on non-loopback host',
+    severity: 'ERROR',
+    explanation:
+      'RFC 9728 and the 2026-07-28 MCP Authorization specification require Protected Resource Metadata URLs on non-loopback hosts to use HTTPS. Plain HTTP discovery metadata exposes OAuth server selection to on-path tampering.',
+    after:
+      'Serve Protected Resource Metadata over `https://` and advertise an `https://` `resource_metadata` URL in `WWW-Authenticate`.',
+    docUrl: AUTH_DISCOVERY_SPEC_URL,
   },
 
   // --- added in 0.10.4 — the deprecated HTTP+SSE transport (SEP-2596) ---

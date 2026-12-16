@@ -92,6 +92,15 @@ export type RuntimeRuleId =
   // added in 0.10.0 — authorization-server metadata checks (auth hardening)
   | 'dcr-still-advertised'
   | 'auth-metadata-missing-iss'
+  // added in 0.19.0 — OAuth 2.1 / RFC 9728 discovery, PKCE S256, and standalone CIMD
+  | 'auth-missing-resource-metadata'
+  | 'auth-missing-pkce-s256'
+  | 'auth-missing-cimd'
+  // OAuth 2.1 multi-AS, bearer methods, scope validation, 403 step-up, and HTTPS metadata checks
+  | 'auth-unsupported-bearer-method'
+  | 'auth-scope-mismatch'
+  | 'auth-insufficient-scope-missing-scope'
+  | 'auth-insecure-resource-metadata'
   // added in 0.10.4 — the deprecated HTTP+SSE transport (SEP-2596)
   | 'legacy-sse-transport'
   // added in 0.18.0: MCP Apps (@modelcontextprotocol/ext-apps) runtime validation
@@ -121,6 +130,13 @@ export const ALL_RUNTIME_RULE_IDS: RuntimeRuleId[] = [
   'ping-still-answered',
   'dcr-still-advertised',
   'auth-metadata-missing-iss',
+  'auth-missing-resource-metadata',
+  'auth-missing-pkce-s256',
+  'auth-missing-cimd',
+  'auth-unsupported-bearer-method',
+  'auth-scope-mismatch',
+  'auth-insufficient-scope-missing-scope',
+  'auth-insecure-resource-metadata',
   'legacy-sse-transport',
   'app-invalid-resource-uri',
   'app-missing-mime-profile',

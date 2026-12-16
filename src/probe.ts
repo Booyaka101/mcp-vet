@@ -28,10 +28,15 @@ import * as path from 'node:path';
 import { Finding, RuntimeRuleId, SpecVersion } from './types';
 import { RUNTIME_RULES } from './rules';
 import { getVersion } from './constants';
-import { analyzeSchemaDialect, DialectIssue } from './schema-dialect';
-import { inspectToolMetadata } from './security';
+import { analyzeSchemaDialect, DialectIssue, isPlainObject } from './schema-dialect';
+import {
+  detectConfigSecretLiteral,
+  detectUrlSecretLiterals,
+  inspectToolMetadata,
+  redactSecretsInText,
+} from './security';
 import { inspectProbeApps } from './apps';
-import { isPlainObject } from './schema-dialect';
+import { isLoopbackHost } from './config-utils';
 
 /** Operational failure — the server could not be probed at all. */
 export class ProbeError extends Error {}
@@ -64,6 +69,12 @@ export interface ProbeOptions {
    * UI tools, capabilities, and `resources/read` HTML (default true; pass false for `--no-apps`).
    */
   apps?: boolean;
+  /** Allow sending auth headers over plain http:// to non-loopback hosts (with a warning). */
+  allowInsecureHttp?: boolean;
+  /** Optional secret values resolved from external env references to guarantee redaction. */
+  extraSecrets?: Iterable<string>;
+  /** Optional warning callback (used by CLI to emit insecure-HTTP warnings to stderr). */
+  onWarning?: (message: string) => void;
 }
 
 export interface ProbeResult {
@@ -76,20 +87,26 @@ export interface ProbeResult {
   toolCount: number;
   /** raw tool definitions returned by tools/list (used by `mcp-vet audit`) */
   tools: unknown[];
-  /** stateless first-request verdict; null = not probed (spec 2025-11-25) */
+  /** stateless first-request verdict; null = not probed (spec 2025-11-25 or 401 skip) */
   statelessOk: boolean | null;
   /** classic initialize-handshake verdict; null = not attempted */
   handshakeOk: boolean | null;
-  /** server/discover verdict; null = not probed (spec 2025-11-25) */
+  /** server/discover verdict; null = not probed (spec 2025-11-25 or 401 skip) */
   discoverOk: boolean | null;
   /** nonexistent-resource error-code verdict; null = not probed or inconclusive */
   errorCodeOk: boolean | null;
+  /** true when unauthenticated HTTP 401 or HTTP 403 insufficient_scope caused tool/RPC checks to be skipped */
+  unauthenticated?: boolean;
+  /** true when HTTP 403 insufficient_scope caused tool/RPC checks to be skipped */
+  insufficientScope?: boolean;
   notes: string[];
 }
 
 interface JsonRpcResponse {
   result?: any;
   error?: { code?: number; message?: string };
+  httpStatus?: number;
+  wwwAuthenticate?: string[];
 }
 
 interface Connection {
@@ -403,13 +420,30 @@ function openHttp(
           msg = null;
         }
       }
-      if (msg && typeof msg === 'object' && ('result' in msg || 'error' in msg)) return msg;
+      const wwwAuthRaw = res.headers.get('www-authenticate');
+      const httpMeta = !res.ok
+        ? {
+            httpStatus: res.status,
+            ...(wwwAuthRaw ? { wwwAuthenticate: [wwwAuthRaw] } : {}),
+          }
+        : {};
+      const isRpcMsg =
+        msg && typeof msg === 'object' && ('result' in msg || isPlainObject(msg.error));
+      if (isRpcMsg) return { ...msg, ...httpMeta };
       if (!res.ok) {
         // An HTTP-level rejection with no JSON-RPC body (e.g. 400 "missing
-        // session") — surface it as a JSON-RPC-shaped error so the stateless
-        // probe classifies it as a rejection, not an operational failure.
+        // session" or 401/OAuth JSON error) — preserve status and challenge
+        // headers so callers distinguish auth challenges from dead servers.
+        const oauthDetail =
+          msg && typeof msg === 'object' && typeof (msg as any).error === 'string'
+            ? `${(msg as any).error}${typeof (msg as any).error_description === 'string' ? `: ${(msg as any).error_description}` : ''}`
+            : body.slice(0, 120).trim();
         return {
-          error: { code: -res.status, message: `HTTP ${res.status} ${body.slice(0, 120).trim()}` },
+          error: {
+            code: -res.status,
+            message: `HTTP ${res.status}${oauthDetail ? ` ${oauthDetail}` : ''}`,
+          },
+          ...httpMeta,
         };
       }
       throw new ConnectionClosedError(
@@ -461,6 +495,8 @@ interface AttemptResult {
   tools?: any[];
   capabilities?: Record<string, unknown>;
   evidence: string;
+  httpStatus?: number;
+  wwwAuthenticate?: string[];
   /** the still-open connection on success — the caller closes it */
   conn?: Connection;
 }
@@ -474,6 +510,8 @@ async function tryStateless(target: ProbeTarget, opts: ProbeOptions): Promise<At
       conn.close();
       return {
         ok: false,
+        httpStatus: resp.httpStatus,
+        wwwAuthenticate: resp.wwwAuthenticate,
         evidence: `stateless tools/list was rejected: ${resp.error.code ?? '?'} ${resp.error.message ?? ''}`.trim(),
       };
     }
@@ -508,6 +546,8 @@ async function tryClassic(target: ProbeTarget, opts: ProbeOptions): Promise<Atte
       conn.close();
       return {
         ok: false,
+        httpStatus: init.httpStatus,
+        wwwAuthenticate: init.wwwAuthenticate,
         evidence: `initialize was rejected: ${init.error.code ?? '?'} ${init.error.message ?? ''}`.trim(),
       };
     }
@@ -517,6 +557,8 @@ async function tryClassic(target: ProbeTarget, opts: ProbeOptions): Promise<Atte
       conn.close();
       return {
         ok: false,
+        httpStatus: lst.httpStatus,
+        wwwAuthenticate: lst.wwwAuthenticate,
         evidence: `tools/list after handshake was rejected: ${lst.error.code ?? '?'} ${lst.error.message ?? ''}`.trim(),
       };
     }
@@ -719,6 +761,7 @@ async function waitUntil(pred: () => boolean, windowMs: number): Promise<void> {
  * Fetch a JSON document with a bounded timeout; null on any failure. Used for
  * the OAuth well-known metadata lookups — a missing document is an expected,
  * inconclusive outcome (many MCP servers use no OAuth at all), never an error.
+ * Never sends target authentication headers to metadata URLs.
  */
 async function fetchJson(url: string, timeoutMs: number): Promise<any | null> {
   try {
@@ -733,64 +776,914 @@ async function fetchJson(url: string, timeoutMs: number): Promise<any | null> {
   }
 }
 
+const HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const AUTH_HEADER_NAME_RE =
+  /^(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)$/i;
+const HEADER_SECRET_KEY_RE =
+  /(?:^|[_-])(?:token|secret|password|passwd|pwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth(?:orization)?|credential|bearer|pat|jwt|session[_-]?key|client[_-]?secret)(?:$|[_-])/i;
+const HEADER_ENV_SECRET_RE = /token|secret|key|pass|pwd|auth|cred|bearer|pat/i;
+
+export interface ParsedProbeHeaders {
+  headers: Record<string, string>;
+  secrets: string[];
+  authHeaderNames: string[];
+}
+
+export function expandDollarEnvTokens(raw: string, lookup: (varName: string) => string): string {
+  const prefix = '${env:';
+  let cursor = 0;
+  let out = '';
+  while (cursor < raw.length) {
+    const start = raw.indexOf(prefix, cursor);
+    if (start === -1) {
+      out += raw.slice(cursor);
+      break;
+    }
+    const end = raw.indexOf('}', start + prefix.length);
+    if (end === -1) {
+      out += raw.slice(cursor);
+      break;
+    }
+    out += raw.slice(cursor, start) + lookup(raw.slice(start + prefix.length, end).trim());
+    cursor = end + 1;
+  }
+  return out;
+}
+
+function resolveHeaderEnvValue(
+  headerName: string,
+  rawVal: string,
+): { value: string; resolvedVars: string[] } {
+  const resolvedVars: string[] = [];
+  const lookup = (varName: string): string => {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(varName)) {
+      throw new ProbeError(
+        `invalid environment variable name "${varName}" in --header "${headerName}"`,
+      );
+    }
+    const val = process.env[varName];
+    if (val === undefined || val === '') {
+      throw new ProbeError(
+        `environment variable "${varName}" referenced by --header "${headerName}" is not set or empty`,
+      );
+    }
+    if (/[\r\n\0]/.test(val)) {
+      throw new ProbeError(
+        `environment variable "${varName}" referenced by --header "${headerName}" contains invalid control characters`,
+      );
+    }
+    resolvedVars.push(varName);
+    return val;
+  };
+
+  if (rawVal.startsWith('env:')) {
+    return { value: lookup(rawVal.slice(4).trim()), resolvedVars };
+  }
+  const spaceIdx = rawVal.search(/\s/);
+  if (spaceIdx > 0) {
+    const prefix = rawVal.slice(0, spaceIdx);
+    const rest = rawVal.slice(spaceIdx).trim();
+    if (rest.startsWith('env:')) {
+      return { value: `${prefix} ${lookup(rest.slice(4).trim())}`, resolvedVars };
+    }
+  }
+  if (rawVal.includes('${env:')) {
+    return { value: expandDollarEnvTokens(rawVal, (v) => lookup(v)), resolvedVars };
+  }
+  return { value: rawVal, resolvedVars };
+}
+
+function analyzeHeaderRecord(
+  headers: Record<string, string>,
+  sensitiveNames?: Set<string>,
+): { secrets: string[]; authHeaderNames: string[] } {
+  const secrets = new Set<string>();
+  const authHeaderNames: string[] = [];
+
+  for (const [k, v] of Object.entries(headers)) {
+    const det = detectConfigSecretLiteral(k, v);
+    const schemeSplit = /^(Bearer|Basic|Token|ApiKey)\s+(.+)$/i.exec(v.trim());
+    const isAuthName = AUTH_HEADER_NAME_RE.test(k) || HEADER_SECRET_KEY_RE.test(k);
+    const isSensitive =
+      isAuthName ||
+      det !== null ||
+      schemeSplit !== null ||
+      (sensitiveNames?.has(k.toLowerCase()) ?? false);
+
+    if (isSensitive) {
+      authHeaderNames.push(k);
+      if (v.trim().length >= 4) secrets.add(v.trim());
+      if (schemeSplit && schemeSplit[2].trim().length >= 4) secrets.add(schemeSplit[2].trim());
+      if (det) for (const s of det.secrets) if (s.length >= 4) secrets.add(s);
+    }
+  }
+  return { secrets: [...secrets], authHeaderNames };
+}
+
 /**
- * Locate the authorization server metadata for an HTTP MCP endpoint:
- * RFC 9728 protected-resource metadata names the authorization server(s), whose
- * RFC 8414 metadata lives under /.well-known/oauth-authorization-server (with
- * and without the issuer's path component). Falls back to the MCP origin as
- * the issuer. Returns null when nothing resolves — an inconclusive outcome.
+ * Parse repeatable CLI `-H, --header <Name: value>` flags into HTTP headers,
+ * expanding `env:VAR` / `Bearer env:VAR` / `${env:VAR}` and collecting secrets.
  */
-async function discoverAuthServerMetadata(
+export function parseProbeHeaders(rawHeaders: string[]): ParsedProbeHeaders {
+  const byLower = new Map<string, { name: string; value: string; sensitiveEnv: boolean }>();
+  for (const raw of rawHeaders) {
+    if (/[\r\n\0]/.test(raw)) {
+      throw new ProbeError('invalid --header: header contains CR/LF/NUL control characters');
+    }
+    const colon = raw.indexOf(':');
+    if (colon <= 0) {
+      throw new ProbeError(`invalid --header "${raw}": expected "Name: value"`);
+    }
+    const name = raw.slice(0, colon).trim();
+    const rawVal = raw.slice(colon + 1).trim();
+    if (!HTTP_HEADER_NAME_RE.test(name)) {
+      throw new ProbeError(`invalid header name "${name}" in --header`);
+    }
+    if (!rawVal) {
+      throw new ProbeError(`header "${name}" cannot have an empty value`);
+    }
+    const { value, resolvedVars } = resolveHeaderEnvValue(name, rawVal);
+    const sensitiveEnv = resolvedVars.some((v) => HEADER_ENV_SECRET_RE.test(v));
+    byLower.set(name.toLowerCase(), { name, value, sensitiveEnv });
+  }
+
+  const headers: Record<string, string> = {};
+  const sensitiveNames = new Set<string>();
+  for (const [lower, entry] of byLower.entries()) {
+    headers[entry.name] = entry.value;
+    if (entry.sensitiveEnv) sensitiveNames.add(lower);
+  }
+  const { secrets, authHeaderNames } = analyzeHeaderRecord(headers, sensitiveNames);
+  return { headers, secrets, authHeaderNames };
+}
+
+export interface WwwAuthChallenge {
+  scheme: string;
+  params: Record<string, string>;
+}
+
+const isAuthTokenChar = (ch: string): boolean => /[!#$%&'*+\-.^_`|~0-9A-Za-z]/.test(ch);
+
+/**
+ * Parse HTTP WWW-Authenticate headers (quoted strings with commas/escapes and
+ * multi-challenge headers such as `Basic ..., Bearer resource_metadata="..."`) in O(n) time.
+ */
+export function parseWwwAuthenticateChallenges(header: string): WwwAuthChallenge[] {
+  const challenges: WwwAuthChallenge[] = [];
+  const len = header.length;
+  let i = 0;
+
+  const skipWsAndCommas = () => {
+    while (i < len && (header[i] === ' ' || header[i] === '\t' || header[i] === ',')) i++;
+  };
+  const skipBws = () => {
+    while (i < len && (header[i] === ' ' || header[i] === '\t')) i++;
+  };
+  const readToken = (): string => {
+    const start = i;
+    while (i < len && isAuthTokenChar(header[i])) i++;
+    return header.slice(start, i);
+  };
+  const readQuoted = (): string => {
+    i++; // opening '"'
+    let out = '';
+    while (i < len) {
+      const ch = header[i++];
+      if (ch === '\\' && i < len) {
+        out += header[i++];
+        continue;
+      }
+      if (ch === '"') break;
+      out += ch;
+    }
+    return out;
+  };
+
+  while (i < len) {
+    skipWsAndCommas();
+    if (i >= len) break;
+    const scheme = readToken();
+    if (!scheme) {
+      i++;
+      continue;
+    }
+    const challenge: WwwAuthChallenge = { scheme, params: {} };
+    challenges.push(challenge);
+
+    skipBws();
+    if (i >= len || header[i] === ',') {
+      if (header[i] === ',') i++;
+      continue;
+    }
+
+    while (i < len) {
+      skipBws();
+      if (i >= len) break;
+      if (header[i] === ',') {
+        i++;
+        skipBws();
+        if (i >= len) break;
+        let look = i;
+        while (look < len && isAuthTokenChar(header[look])) look++;
+        if (look === i) break;
+        let afterTok = look;
+        while (afterTok < len && (header[afterTok] === ' ' || header[afterTok] === '\t')) afterTok++;
+        const isParam =
+          header[afterTok] === '=' &&
+          afterTok + 1 < len &&
+          header[afterTok + 1] !== '=' &&
+          header[afterTok + 1] !== ',';
+        if (!isParam) break;
+      }
+
+      const key = readToken();
+      if (!key) {
+        i++;
+        continue;
+      }
+      skipBws();
+      if (header[i] !== '=') {
+        while (i < len && header[i] !== ',') i++;
+        continue;
+      }
+      i++;
+      skipBws();
+      if (i >= len) break;
+      let val = '';
+      if (header[i] === '"') {
+        val = readQuoted();
+      } else {
+        const start = i;
+        while (i < len && header[i] !== ',' && header[i] !== ' ' && header[i] !== '\t') i++;
+        val = header.slice(start, i);
+      }
+      const lowerKey = key.toLowerCase();
+      if (!(lowerKey in challenge.params)) challenge.params[lowerKey] = val;
+      skipBws();
+      if (i < len && header[i] !== ',') break;
+    }
+  }
+  return challenges;
+}
+
+function selectChallengeResourceMetadata(
+  wwwAuthenticate: string[],
+): { scheme?: string; resourceMetadata?: string; scope?: string; error?: string } {
+  const challenges = wwwAuthenticate.flatMap(parseWwwAuthenticateChallenges);
+  const bearerChallenges = challenges.filter((c) => c.scheme.toLowerCase() === 'bearer');
+  const bearerWithRm = bearerChallenges.find((c) => typeof c.params.resource_metadata === 'string');
+  const anyWithRm =
+    bearerWithRm ?? challenges.find((c) => typeof c.params.resource_metadata === 'string');
+  const bearerWithError = bearerChallenges.find((c) => typeof c.params.error === 'string');
+  const bearerWithScope = bearerChallenges.find((c) => typeof c.params.scope === 'string');
+  const primary =
+    bearerWithError ??
+    anyWithRm ??
+    bearerWithScope ??
+    bearerChallenges[0] ??
+    challenges[0];
+  if (!primary) return {};
+  return {
+    scheme: primary.scheme,
+    resourceMetadata: anyWithRm?.params.resource_metadata,
+    scope:
+      primary.params.scope ??
+      bearerWithScope?.params.scope ??
+      challenges.find((c) => typeof c.params.scope === 'string')?.params.scope,
+    error:
+      primary.params.error ??
+      bearerWithError?.params.error ??
+      challenges.find((c) => typeof c.params.error === 'string')?.params.error,
+  };
+}
+
+function validHttpUrls(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    try {
+      const u = new URL(trimmed);
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+    } catch {
+      /* ignore non-URL entries */
+    }
+  }
+  return out;
+}
+
+export interface CanonicalResourceResult {
+  ok: boolean;
+  canonical?: string;
+  origin?: string;
+  path?: string;
+  search?: string;
+  reason?: string;
+}
+
+/**
+ * Canonicalize an RFC 9728 resource URI: lowercase scheme and host, strip
+ * default ports (:443 for https, :80 for http), reject fragments and userinfo,
+ * and normalize trailing slashes.
+ */
+export function canonicalizeResourceUri(raw: string): CanonicalResourceResult {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, reason: 'resource URI is empty' };
+  if (trimmed.includes('#')) {
+    return { ok: false, reason: 'resource URI must not contain a fragment (#...)' };
+  }
+  let u: URL;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return { ok: false, reason: 'resource URI is not a valid absolute URL' };
+  }
+  const scheme = u.protocol.toLowerCase();
+  if (scheme !== 'http:' && scheme !== 'https:') {
+    return { ok: false, reason: `unsupported scheme "${scheme}" (expected http: or https:)` };
+  }
+  if (u.username || u.password) {
+    return { ok: false, reason: 'resource URI must not contain userinfo' };
+  }
+  const host = u.hostname.toLowerCase();
+  let port = u.port;
+  if ((scheme === 'https:' && port === '443') || (scheme === 'http:' && port === '80')) {
+    port = '';
+  }
+  const origin = `${scheme}//${host}${port ? `:${port}` : ''}`;
+  const normPath = u.pathname.replace(/\/+$/, '');
+  const search = u.search;
+  return {
+    ok: true,
+    canonical: `${origin}${normPath}${search}`,
+    origin,
+    path: normPath,
+    search,
+  };
+}
+
+/**
+ * Canonical RFC 9728 section 3.3 resource URI matcher. Matches exact canonical
+ * URIs as well as a valid hierarchical parent path of the MCP endpoint.
+ */
+export function matchCanonicalResourceUri(
+  declaredResource: string,
   mcpUrl: string,
+): { match: boolean; declaredCanonical?: string; targetCanonical?: string; reason?: string } {
+  const target = canonicalizeResourceUri(mcpUrl);
+  if (!target.ok) {
+    return { match: false, reason: `invalid target URL: ${target.reason}` };
+  }
+  const declared = canonicalizeResourceUri(declaredResource);
+  if (!declared.ok) {
+    return { match: false, targetCanonical: target.canonical, reason: declared.reason };
+  }
+  if (declared.canonical === target.canonical) {
+    return {
+      match: true,
+      declaredCanonical: declared.canonical,
+      targetCanonical: target.canonical,
+    };
+  }
+  if (declared.origin === target.origin && !declared.search) {
+    const isExactPath = declared.path === target.path;
+    const isParentPath = declared.path === '' || target.path!.startsWith(`${declared.path}/`);
+    if (isExactPath || isParentPath) {
+      return {
+        match: true,
+        declaredCanonical: declared.canonical,
+        targetCanonical: target.canonical,
+      };
+    }
+  }
+  return {
+    match: false,
+    declaredCanonical: declared.canonical,
+    targetCanonical: target.canonical,
+    reason: `normalized "${declared.canonical}" does not match target "${target.canonical}"`,
+  };
+}
+
+interface ProtectedResourceOutcome {
+  status: 'valid' | 'invalid' | 'missing' | 'insecure';
+  prmUrl?: string;
+  source?: 'www-authenticate' | 'well-known';
+  issuers: string[];
+  hasBearerMethodsSupported?: boolean;
+  bearerMethodsSupported?: unknown;
+  hasScopesSupported?: boolean;
+  scopesSupported?: string[];
+  insecureResourceMetadata?: { url: string; host: string; refused: boolean };
+  reason?: string;
+  triedUrls: string[];
+}
+
+async function discoverProtectedResourceMetadata(
+  mcpUrl: string,
+  wwwAuthenticate: string[],
   timeoutMs: number,
-): Promise<{ metadata: any; url: string } | null> {
+  notes: string[],
+  opts?: { allowInsecureHttp?: boolean; onWarning?: (msg: string) => void },
+): Promise<ProtectedResourceOutcome> {
   let u: URL;
   try {
     u = new URL(mcpUrl);
   } catch {
-    return null;
+    return { status: 'missing', issuers: [], triedUrls: [] };
   }
-  const mcpPath = u.pathname.replace(/\/$/, '');
-  const issuers: string[] = [];
-  for (const c of [
-    `${u.origin}/.well-known/oauth-protected-resource${mcpPath}`,
-    `${u.origin}/.well-known/oauth-protected-resource`,
-  ]) {
-    const pr = await fetchJson(c, timeoutMs);
-    const as = pr && Array.isArray(pr.authorization_servers) ? pr.authorization_servers : [];
-    for (const a of as) if (typeof a === 'string') issuers.push(a);
-    if (issuers.length) break;
-  }
-  if (!issuers.length) issuers.push(u.origin);
 
-  const tried = new Set<string>();
-  for (const issuer of issuers) {
-    let iu: URL;
+  const challenge = selectChallengeResourceMetadata(wwwAuthenticate);
+  let explicitUrl: string | undefined;
+  let insecureMeta: { url: string; host: string; refused: boolean } | undefined;
+
+  if (challenge.resourceMetadata !== undefined) {
     try {
-      iu = new URL(issuer);
+      const parsed = new URL(challenge.resourceMetadata);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        explicitUrl = parsed.toString();
+        if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)) {
+          const refused = !opts?.allowInsecureHttp;
+          insecureMeta = { url: explicitUrl, host: parsed.hostname, refused };
+          if (refused) {
+            return {
+              status: 'insecure',
+              prmUrl: explicitUrl,
+              source: 'www-authenticate',
+              issuers: [],
+              insecureResourceMetadata: insecureMeta,
+              triedUrls: [],
+              reason: `WWW-Authenticate resource_metadata URL "${explicitUrl}" uses plain http:// on non-loopback host "${parsed.hostname}" (refused to fetch without --allow-insecure-http)`,
+            };
+          }
+          const warnMsg = `warning: fetching plain http:// resource_metadata URL "${explicitUrl}" on non-loopback host "${parsed.hostname}" because --allow-insecure-http is set`;
+          notes.push(warnMsg);
+          opts?.onWarning?.(warnMsg);
+        }
+      } else {
+        notes.push(
+          `protected-resource-metadata: unsupported scheme in WWW-Authenticate resource_metadata (${parsed.protocol}); falling back to /.well-known/oauth-protected-resource`,
+        );
+      }
     } catch {
-      continue;
+      notes.push(
+        `protected-resource-metadata: invalid URL in WWW-Authenticate resource_metadata ("${challenge.resourceMetadata}"); falling back to /.well-known/oauth-protected-resource`,
+      );
     }
-    const ipath = iu.pathname.replace(/\/$/, '');
-    for (const mc of [
-      `${iu.origin}/.well-known/oauth-authorization-server${ipath}`,
-      `${iu.origin}/.well-known/oauth-authorization-server`,
-    ]) {
-      if (tried.has(mc)) continue;
-      tried.add(mc);
-      const m = await fetchJson(mc, timeoutMs);
-      if (
-        m &&
-        typeof m === 'object' &&
-        (typeof m.issuer === 'string' ||
-          typeof m.authorization_endpoint === 'string' ||
-          typeof m.registration_endpoint === 'string')
-      ) {
-        return { metadata: m, url: mc };
+  }
+
+  const triedUrls: string[] = [];
+  let fetchedUrl: string | undefined;
+  let prm: any = null;
+  let source: 'www-authenticate' | 'well-known' | undefined;
+
+  if (explicitUrl) {
+    triedUrls.push(explicitUrl);
+    prm = await fetchJson(explicitUrl, timeoutMs);
+    fetchedUrl = explicitUrl;
+    source = 'www-authenticate';
+  } else {
+    const mcpPath = u.pathname.replace(/\/+$/, '');
+    const candidates = [
+      ...new Set([
+        `${u.origin}/.well-known/oauth-protected-resource${mcpPath}`,
+        `${u.origin}/.well-known/oauth-protected-resource`,
+      ]),
+    ];
+    for (const c of candidates) {
+      triedUrls.push(c);
+      const doc = await fetchJson(c, timeoutMs);
+      if (isPlainObject(doc)) {
+        prm = doc;
+        fetchedUrl = c;
+        source = 'well-known';
+        break;
       }
     }
   }
+
+  if (!isPlainObject(prm) || !fetchedUrl) {
+    return {
+      status: 'missing',
+      issuers: [],
+      triedUrls,
+      ...(insecureMeta ? { insecureResourceMetadata: insecureMeta } : {}),
+      reason: `no valid RFC 9728 Protected Resource Metadata document returned (checked ${triedUrls.join(', ')})`,
+    };
+  }
+
+  if (prm.resource !== undefined && typeof prm.resource !== 'string') {
+    return {
+      status: 'invalid',
+      prmUrl: fetchedUrl,
+      source,
+      issuers: [],
+      triedUrls,
+      ...(insecureMeta ? { insecureResourceMetadata: insecureMeta } : {}),
+      reason: `protected resource metadata at ${fetchedUrl} declares non-string resource (${typeof prm.resource}) (RFC 9728 §3.3)`,
+    };
+  }
+
+  if (typeof prm.resource === 'string') {
+    const resMatch = matchCanonicalResourceUri(prm.resource, mcpUrl);
+    if (!resMatch.match) {
+      const detail = resMatch.declaredCanonical
+        ? `protected resource metadata at ${fetchedUrl} declares resource "${prm.resource}" (normalized "${resMatch.declaredCanonical}"), which does not match target "${mcpUrl}" (normalized "${resMatch.targetCanonical}") (RFC 9728 §3.3)`
+        : `protected resource metadata at ${fetchedUrl} declares invalid resource "${prm.resource}" (${resMatch.reason}) for target "${mcpUrl}" (RFC 9728 §3.3)`;
+      return {
+        status: 'invalid',
+        prmUrl: fetchedUrl,
+        source,
+        issuers: [],
+        triedUrls,
+        ...(insecureMeta ? { insecureResourceMetadata: insecureMeta } : {}),
+        reason: detail,
+      };
+    }
+  }
+
+  const issuers = validHttpUrls(prm.authorization_servers);
+  if (issuers.length === 0) {
+    return {
+      status: 'invalid',
+      prmUrl: fetchedUrl,
+      source,
+      issuers: [],
+      triedUrls,
+      ...(insecureMeta ? { insecureResourceMetadata: insecureMeta } : {}),
+      reason: `protected resource metadata at ${fetchedUrl} omits a non-empty authorization_servers array`,
+    };
+  }
+
+  const hasBearerMethodsSupported =
+    'bearer_methods_supported' in prm && prm.bearer_methods_supported !== undefined;
+  const hasScopesSupported = Array.isArray(prm.scopes_supported);
+  const scopesSupported = hasScopesSupported
+    ? (prm.scopes_supported as unknown[]).filter((s): s is string => typeof s === 'string')
+    : undefined;
+
+  return {
+    status: 'valid',
+    prmUrl: fetchedUrl,
+    source,
+    issuers,
+    hasBearerMethodsSupported,
+    bearerMethodsSupported: hasBearerMethodsSupported ? prm.bearer_methods_supported : undefined,
+    hasScopesSupported,
+    scopesSupported,
+    ...(insecureMeta ? { insecureResourceMetadata: insecureMeta } : {}),
+    triedUrls,
+  };
+}
+
+/**
+ * Locate authorization server metadata for a single issuer URL per RFC 8414
+ * and OpenID Connect Discovery 1.0 (MCP 2026-07-28 Authorization Server Discovery).
+ * Never sends target authentication headers to metadata URLs.
+ */
+async function discoverSingleAuthServerMetadata(
+  issuer: string,
+  timeoutMs: number,
+): Promise<{ metadata: any; url: string; expectedIssuer: string } | null> {
+  let iu: URL;
+  try {
+    iu = new URL(issuer);
+  } catch {
+    return null;
+  }
+  const ipath = iu.pathname.replace(/\/+$/, '');
+  const candidates = ipath
+    ? [
+        `${iu.origin}/.well-known/oauth-authorization-server${ipath}`,
+        `${iu.origin}/.well-known/openid-configuration${ipath}`,
+        `${iu.origin}${ipath}/.well-known/openid-configuration`,
+      ]
+    : [
+        `${iu.origin}/.well-known/oauth-authorization-server`,
+        `${iu.origin}/.well-known/openid-configuration`,
+      ];
+
+  const tried = new Set<string>();
+  for (const mc of candidates) {
+    if (tried.has(mc)) continue;
+    tried.add(mc);
+    const m = await fetchJson(mc, timeoutMs);
+    if (
+      isPlainObject(m) &&
+      (typeof m.issuer === 'string' ||
+        typeof m.authorization_endpoint === 'string' ||
+        typeof m.token_endpoint === 'string' ||
+        typeof m.registration_endpoint === 'string' ||
+        Array.isArray(m.code_challenge_methods_supported))
+    ) {
+      return { metadata: m, url: mc, expectedIssuer: issuer };
+    }
+  }
   return null;
+}
+
+function validateBearerMethods(
+  prm: ProtectedResourceOutcome,
+  label: string,
+  findings: Finding[],
+  notes: string[],
+): void {
+  if (!prm.hasBearerMethodsSupported) return;
+  const raw = prm.bearerMethodsSupported;
+  const includesHeader = Array.isArray(raw) && raw.includes('header');
+  if (includesHeader) {
+    notes.push(
+      `auth-unsupported-bearer-method: passed (${prm.prmUrl}) - bearer_methods_supported includes "header"`,
+    );
+    return;
+  }
+  const detail = `protected resource metadata at ${prm.prmUrl} advertises bearer_methods_supported=${JSON.stringify(raw)}, which does not include "header" (required by RFC 6750 and MCP OAuth 2.1)`;
+  findings.push(runtimeFinding('auth-unsupported-bearer-method', label, detail));
+  notes.push(`auth-unsupported-bearer-method: ERROR - ${detail}`);
+}
+
+function validateChallengedScopes(
+  rawScope: string | undefined,
+  supportedScopes: string[] | null,
+  scopeSource: string,
+  label: string,
+  findings: Finding[],
+  notes: string[],
+): void {
+  if (!rawScope || !rawScope.trim()) return;
+  const challenged = [...new Set(rawScope.trim().split(/\s+/).filter(Boolean))];
+  if (challenged.length === 0) return;
+  if (!supportedScopes) {
+    notes.push(
+      `auth-scope-mismatch: inconclusive - challenged scope(s) (${challenged.join(' ')}) could not be checked because neither PRM nor AS metadata advertises scopes_supported`,
+    );
+    return;
+  }
+  const allowed = new Set(supportedScopes);
+  const missing = challenged.filter((s) => !allowed.has(s));
+  if (missing.length > 0) {
+    const detail = `WWW-Authenticate challenged scope(s) ${JSON.stringify(missing)} not listed in scopes_supported (${JSON.stringify(supportedScopes)}) from ${scopeSource}`;
+    findings.push(runtimeFinding('auth-scope-mismatch', label, detail));
+    notes.push(`auth-scope-mismatch: WARN - ${detail}`);
+  } else {
+    notes.push(
+      `auth-scope-mismatch: passed - challenged scope(s) (${challenged.join(' ')}) listed in scopes_supported (${scopeSource})`,
+    );
+  }
+}
+
+function auditAuthServerMetadata(
+  found: { metadata: any; url: string; expectedIssuer: string },
+  label: string,
+  findings: Finding[],
+  notes: string[],
+): void {
+  const m = found.metadata;
+  const issTag = found.expectedIssuer;
+  const hasReg = typeof m.registration_endpoint === 'string' && m.registration_endpoint.trim().length > 0;
+  const hasCimd = m.client_id_metadata_document_supported === true;
+
+  if (hasReg && !hasCimd) {
+    findings.push(
+      runtimeFinding(
+        'dcr-still-advertised',
+        label,
+        `authorization-server metadata for issuer "${issTag}" at ${found.url} advertises registration_endpoint (${m.registration_endpoint}) with no client_id_metadata_document_supported alternative`,
+      ),
+    );
+    notes.push(
+      `dcr-still-advertised: WARN (${issTag}) - registration_endpoint advertised with no CIMD alternative`,
+    );
+  } else if (hasReg) {
+    notes.push(
+      `dcr-still-advertised: passed (${issTag}) - client_id_metadata_document_supported: true (registration_endpoint remains as a backwards-compatibility fallback)`,
+    );
+    notes.push(`auth-missing-cimd: passed (${issTag}) - client_id_metadata_document_supported: true`);
+  } else if (!hasCimd) {
+    findings.push(
+      runtimeFinding(
+        'auth-missing-cimd',
+        label,
+        `authorization-server metadata for issuer "${issTag}" at ${found.url} omits client_id_metadata_document_supported: true (no Client ID Metadata Document support advertised)`,
+      ),
+    );
+    notes.push(`dcr-still-advertised: clean (${issTag}) - no registration_endpoint advertised`);
+    notes.push(
+      `auth-missing-cimd: WARN (${issTag}) - metadata omits client_id_metadata_document_supported: true`,
+    );
+  } else {
+    notes.push(`dcr-still-advertised: clean (${issTag}) - no registration_endpoint advertised`);
+    notes.push(`auth-missing-cimd: passed (${issTag}) - client_id_metadata_document_supported: true`);
+  }
+
+  const hasIssuer = typeof m.issuer === 'string' && m.issuer.trim().length > 0;
+  if (!hasIssuer) {
+    findings.push(
+      runtimeFinding(
+        'auth-metadata-missing-iss',
+        label,
+        `authorization-server metadata for issuer "${issTag}" at ${found.url} omits required issuer field (RFC 8414 §3.3)`,
+      ),
+    );
+    notes.push(`auth-metadata-missing-iss: WARN (${issTag}) - metadata omits required issuer field`);
+  } else if (m.issuer !== issTag) {
+    findings.push(
+      runtimeFinding(
+        'auth-metadata-missing-iss',
+        label,
+        `authorization-server metadata for issuer "${issTag}" at ${found.url} declares issuer "${m.issuer}", which does not match expected issuer "${issTag}" (RFC 8414 §3.3)`,
+      ),
+    );
+    notes.push(
+      `auth-metadata-missing-iss: WARN (${issTag}) - metadata issuer "${m.issuer}" does not match expected issuer`,
+    );
+  } else if (m.authorization_response_iss_parameter_supported === true) {
+    notes.push(
+      `auth-metadata-missing-iss: passed (${issTag}) - issuer matches and authorization_response_iss_parameter_supported: true`,
+    );
+  } else {
+    findings.push(
+      runtimeFinding(
+        'auth-metadata-missing-iss',
+        label,
+        `authorization-server metadata for issuer "${issTag}" at ${found.url} omits authorization_response_iss_parameter_supported (RFC 9207)`,
+      ),
+    );
+    notes.push(
+      `auth-metadata-missing-iss: WARN (${issTag}) - metadata omits authorization_response_iss_parameter_supported`,
+    );
+  }
+
+  const challengeMethods = Array.isArray(m.code_challenge_methods_supported)
+    ? m.code_challenge_methods_supported
+    : null;
+  if (challengeMethods && challengeMethods.includes('S256')) {
+    notes.push(
+      `auth-missing-pkce-s256: passed (${issTag}) - code_challenge_methods_supported includes S256`,
+    );
+  } else {
+    const detail = challengeMethods
+      ? `code_challenge_methods_supported (${JSON.stringify(challengeMethods)}) does not include "S256"`
+      : 'omits code_challenge_methods_supported';
+    findings.push(
+      runtimeFinding(
+        'auth-missing-pkce-s256',
+        label,
+        `authorization-server metadata for issuer "${issTag}" at ${found.url} ${detail}. MCP 2026-07-28 clients MUST verify PKCE S256 support before proceeding`,
+      ),
+    );
+    notes.push(`auth-missing-pkce-s256: ERROR (${issTag}) - ${detail}`);
+  }
+}
+
+/**
+ * Evaluate RFC 9728 Protected Resource Metadata and OAuth 2.1 Authorization
+ * Server metadata across all listed issuers (DCR deprecation, CIMD, RFC 9207 /
+ * RFC 8414 issuer, PKCE S256, bearer_methods_supported, scopes_supported,
+ * HTTPS enforcement, and HTTP 403 insufficient_scope checks).
+ */
+async function evaluateHttpAuthCompliance(input: {
+  mcpUrl: string;
+  label: string;
+  timeoutMs: number;
+  challengeStatus?: 401 | 403;
+  wwwAuthenticate: string[];
+  allowInsecureHttp?: boolean;
+  onWarning?: (msg: string) => void;
+}): Promise<{ findings: Finding[]; notes: string[] }> {
+  const findings: Finding[] = [];
+  const notes: string[] = [];
+  let u: URL;
+  try {
+    u = new URL(input.mcpUrl);
+  } catch {
+    return { findings, notes };
+  }
+
+  const ch = selectChallengeResourceMetadata(input.wwwAuthenticate);
+  if (input.challengeStatus === 401) {
+    if (input.wwwAuthenticate.length === 0) {
+      notes.push(
+        '401 challenge: no WWW-Authenticate header present; falling back to /.well-known/oauth-protected-resource',
+      );
+    } else if (ch.resourceMetadata !== undefined) {
+      notes.push(
+        `401 challenge: WWW-Authenticate (${ch.scheme ?? 'Bearer'}) resource_metadata: ${ch.resourceMetadata}${ch.scope ? `, scope: ${ch.scope}` : ''}`,
+      );
+    } else {
+      notes.push(
+        `401 challenge: WWW-Authenticate (${ch.scheme ?? 'challenge'}) without resource_metadata${ch.scope ? `, scope: ${ch.scope}` : ''}; falling back to /.well-known/oauth-protected-resource`,
+      );
+    }
+  } else if (input.challengeStatus === 403) {
+    notes.push(
+      `403 insufficient_scope challenge: WWW-Authenticate (${ch.scheme ?? 'Bearer'})${ch.resourceMetadata ? ` resource_metadata: ${ch.resourceMetadata}` : ' without resource_metadata'}${ch.scope ? `, scope: ${ch.scope}` : ', scope: (omitted)'}`,
+    );
+    if (!ch.scope || !ch.scope.trim()) {
+      const detail = `HTTP 403 WWW-Authenticate (${ch.scheme ?? 'Bearer'}) returned error="insufficient_scope" without a non-empty scope="..." parameter`;
+      findings.push(runtimeFinding('auth-insufficient-scope-missing-scope', input.label, detail));
+      notes.push(`auth-insufficient-scope-missing-scope: WARN - ${detail}`);
+    }
+  }
+
+  const prm = await discoverProtectedResourceMetadata(
+    input.mcpUrl,
+    input.wwwAuthenticate,
+    input.timeoutMs,
+    notes,
+    { allowInsecureHttp: input.allowInsecureHttp, onWarning: input.onWarning },
+  );
+
+  if (prm.insecureResourceMetadata) {
+    const info = prm.insecureResourceMetadata;
+    const detail = info.refused
+      ? `WWW-Authenticate resource_metadata URL "${info.url}" uses plain http:// on non-loopback host "${info.host}"; refused to fetch (non-loopback metadata URLs MUST use HTTPS)`
+      : `WWW-Authenticate resource_metadata URL "${info.url}" uses plain http:// on non-loopback host "${info.host}" (fetched only because --allow-insecure-http was set; non-loopback metadata URLs MUST use HTTPS)`;
+    findings.push(runtimeFinding('auth-insecure-resource-metadata', input.label, detail));
+    notes.push(`auth-insecure-resource-metadata: ERROR - ${detail}`);
+    if (prm.status === 'insecure') {
+      notes.push(
+        'authorization-server-metadata: skipped - refused to fetch insecure plain http:// resource_metadata URL',
+      );
+      return { findings, notes };
+    }
+  }
+
+  if (prm.status === 'valid') {
+    const via =
+      prm.source === 'www-authenticate'
+        ? 'WWW-Authenticate resource_metadata'
+        : '.well-known/oauth-protected-resource';
+    notes.push(
+      `protected-resource-metadata: passed - discovered via ${via} (${prm.prmUrl}); authorization_servers: ${prm.issuers.join(', ')}`,
+    );
+    validateBearerMethods(prm, input.label, findings, notes);
+  } else if (
+    input.challengeStatus === 401 ||
+    input.challengeStatus === 403 ||
+    prm.status === 'invalid'
+  ) {
+    const detail =
+      prm.reason ??
+      `HTTP ${input.challengeStatus ?? 401} endpoint yielded no RFC 9728 Protected Resource Metadata`;
+    findings.push(runtimeFinding('auth-missing-resource-metadata', input.label, detail));
+    notes.push(`auth-missing-resource-metadata: ERROR - ${detail}`);
+  }
+
+  const issuersToAudit = prm.status === 'valid' ? prm.issuers : [u.origin];
+  let discoveredCount = 0;
+  let hasAsScopes = false;
+  const asScopes = new Set<string>();
+
+  for (const issuer of issuersToAudit) {
+    const found = await discoverSingleAuthServerMetadata(issuer, input.timeoutMs);
+    if (!found) {
+      if (prm.status === 'valid') {
+        notes.push(
+          `authorization-server-metadata (${issuer}): inconclusive - could not fetch metadata from RFC 8414 or OIDC discovery endpoints`,
+        );
+      }
+      continue;
+    }
+    discoveredCount++;
+    if (Array.isArray(found.metadata.scopes_supported)) {
+      hasAsScopes = true;
+      for (const s of found.metadata.scopes_supported) {
+        if (typeof s === 'string') asScopes.add(s);
+      }
+    }
+    auditAuthServerMetadata(found, input.label, findings, notes);
+  }
+
+  if (discoveredCount === 0) {
+    notes.push(
+      'dcr-still-advertised / auth-metadata-missing-iss: inconclusive - no authorization-server metadata advertised (the server may not use OAuth)',
+    );
+    if (prm.status === 'valid') {
+      notes.push(
+        `auth-missing-pkce-s256 / auth-missing-cimd: inconclusive - could not fetch authorization-server metadata from ${prm.issuers.join(', ')}`,
+      );
+    }
+  }
+
+  if (ch.scope && ch.scope.trim()) {
+    const supported = prm.hasScopesSupported
+      ? prm.scopesSupported!
+      : hasAsScopes
+        ? [...asScopes]
+        : null;
+    const scopeSource = prm.hasScopesSupported
+      ? `protected resource metadata (${prm.prmUrl})`
+      : 'authorization-server metadata';
+    validateChallengedScopes(ch.scope, supported, scopeSource, input.label, findings, notes);
+  }
+
+  return { findings, notes };
 }
 
 /**
@@ -807,14 +1700,18 @@ async function discoverAuthServerMetadata(
 async function sniffLegacySse(
   url: string,
   timeoutMs: number,
+  baseHeaders?: Record<string, string>,
 ): Promise<{ kind: 'legacy' | 'clean' | 'inconclusive'; detail: string }> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const headers: Record<string, string> = {};
+  if (baseHeaders) for (const [k, v] of Object.entries(baseHeaders)) headers[k.toLowerCase()] = v;
+  headers.accept = 'text/event-stream';
   let res: Response;
   try {
     res = await fetch(url, {
       method: 'GET',
-      headers: { accept: 'text/event-stream' },
+      headers,
       signal: ctrl.signal,
     });
   } catch (err) {
@@ -867,7 +1764,7 @@ async function sniffLegacySse(
 }
 
 /**
- * Runs the fourteen `--spec 2026-07-28` compliance checks and returns the
+ * Runs the seventeen `--spec 2026-07-28` compliance checks and returns the
  * findings plus human-readable notes to fold into the ProbeResult:
  *   1. stateless-no-session          ERROR — a no-session request must not be refused
  *   2. stateless-no-init             ERROR — a no-handshake request must be answered
@@ -882,9 +1779,14 @@ async function sniffLegacySse(
  *  10. ping-still-answered           WARN  — the removed ping must be -32601
  *  11. dcr-still-advertised          WARN  — AS metadata advertises registration_endpoint
  *                                            with no CIMD alternative (PR #2858)
- *  12. auth-metadata-missing-iss     WARN  — AS metadata omits
+ *  12. auth-metadata-missing-iss     WARN  — AS metadata omits/mismatches issuer or omits
  *                                            authorization_response_iss_parameter_supported (SEP-2468)
- *  13. legacy-sse-transport          WARN  — GET on the endpoint serves the legacy
+ *  13. auth-missing-resource-metadata ERROR — HTTP 401 endpoint lacks RFC 9728 PRM or
+ *                                            non-empty authorization_servers
+ *  14. auth-missing-pkce-s256        ERROR — AS metadata omits code_challenge_methods_supported
+ *                                            containing "S256"
+ *  15. auth-missing-cimd             WARN  — AS metadata omits client_id_metadata_document_supported: true
+ *  16. legacy-sse-transport          WARN  — GET on the endpoint serves the legacy
  *                                            two-endpoint HTTP+SSE transport (SEP-2596)
  */
 async function runSpecChecks(
@@ -1202,51 +2104,27 @@ async function runSpecChecks(
       notes.push(`ping-still-answered: inconclusive — ${(err as Error).message}`);
     }
 
-    // Checks 11 & 12 — authorization-server metadata (auth hardening, 0.10.0).
-    // Pure well-known HTTP lookups, independent of the MCP connection. An
-    // unauthenticated server, a server with no OAuth, or unreachable metadata
-    // is inconclusive — never a violation.
+    // Checks 11 & 12 (+ 0.19.0 RFC 9728, PKCE S256, CIMD) — authorization-server
+    // metadata. Pure well-known HTTP lookups, independent of the MCP connection.
+    // Never sends target authentication headers to PRM/AS metadata URLs.
     if (!isHttp) {
       notes.push(
         'dcr-still-advertised / auth-metadata-missing-iss: skipped — authorization-server metadata is an HTTP concern; target is stdio',
       );
+      notes.push(
+        'auth-missing-resource-metadata / auth-missing-pkce-s256 / auth-missing-cimd: skipped — target is stdio',
+      );
     } else {
-      const found = await discoverAuthServerMetadata((target as { url: string }).url, opts.timeoutMs);
-      if (!found) {
-        notes.push(
-          'dcr-still-advertised / auth-metadata-missing-iss: inconclusive — no authorization-server metadata advertised (the server may not use OAuth)',
-        );
-      } else {
-        const m = found.metadata;
-        if (typeof m.registration_endpoint === 'string' && m.client_id_metadata_document_supported !== true) {
-          findings.push(
-            runtimeFinding(
-              'dcr-still-advertised',
-              label,
-              `authorization-server metadata at ${found.url} advertises registration_endpoint (${m.registration_endpoint}) with no client_id_metadata_document_supported alternative`,
-            ),
-          );
-          notes.push('dcr-still-advertised: WARN — registration_endpoint advertised with no CIMD alternative');
-        } else if (typeof m.registration_endpoint === 'string') {
-          notes.push(
-            'dcr-still-advertised: passed — client_id_metadata_document_supported: true (registration_endpoint remains as a backwards-compatibility fallback)',
-          );
-        } else {
-          notes.push('dcr-still-advertised: clean — no registration_endpoint advertised');
-        }
-        if (m.authorization_response_iss_parameter_supported === true) {
-          notes.push('auth-metadata-missing-iss: passed — authorization_response_iss_parameter_supported: true');
-        } else {
-          findings.push(
-            runtimeFinding(
-              'auth-metadata-missing-iss',
-              label,
-              `authorization-server metadata at ${found.url} omits authorization_response_iss_parameter_supported (RFC 9207)`,
-            ),
-          );
-          notes.push('auth-metadata-missing-iss: WARN — metadata omits authorization_response_iss_parameter_supported');
-        }
-      }
+      const auth = await evaluateHttpAuthCompliance({
+        mcpUrl: (target as { url: string }).url,
+        label,
+        timeoutMs: opts.timeoutMs,
+        wwwAuthenticate: [],
+        allowInsecureHttp: Boolean(opts.allowInsecureHttp),
+        onWarning: opts.onWarning,
+      });
+      findings.push(...auth.findings);
+      notes.push(...auth.notes);
     }
 
     // Check 13 — legacy-sse-transport (SEP-2596). A fresh GET on the endpoint
@@ -1258,7 +2136,11 @@ async function runSpecChecks(
         'legacy-sse-transport: skipped — the HTTP+SSE transport is an HTTP concern; target is stdio',
       );
     } else {
-      const sse = await sniffLegacySse((target as { url: string }).url, opts.timeoutMs);
+      const sse = await sniffLegacySse(
+        (target as { url: string }).url,
+        opts.timeoutMs,
+        (target as { headers?: Record<string, string> }).headers,
+      );
       if (sse.kind === 'legacy') {
         findings.push(runtimeFinding('legacy-sse-transport', label, sse.detail));
         notes.push(
@@ -1278,10 +2160,64 @@ async function runSpecChecks(
   return { findings, notes };
 }
 
+function redactProbeResult(result: ProbeResult, secrets: Set<string>): ProbeResult {
+  const clean = (s: string) => redactSecretsInText(s, secrets);
+  return {
+    ...result,
+    target: clean(result.target),
+    notes: result.notes.map(clean),
+    findings: result.findings.map((f) => ({
+      ...f,
+      file: clean(f.file),
+      explanation: clean(f.explanation),
+      before: clean(f.before),
+      after: clean(f.after),
+    })),
+  };
+}
+
 export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Promise<ProbeResult> {
   const label = targetLabel(target);
   const findings: Finding[] = [];
   const notes: string[] = [];
+  const secretSet = new Set<string>(opts.extraSecrets ?? []);
+  const headerInfo =
+    target.kind === 'http' && target.headers
+      ? analyzeHeaderRecord(target.headers)
+      : { secrets: [], authHeaderNames: [] };
+  for (const s of headerInfo.secrets) secretSet.add(s);
+
+  const failProbe = (msg: string): never => {
+    throw new ProbeError(redactSecretsInText(msg, secretSet));
+  };
+
+  if (target.kind === 'http') {
+    let targetUrlObj: URL;
+    try {
+      targetUrlObj = new URL(target.url);
+    } catch {
+      failProbe(`invalid HTTP target URL: "${target.url}"`);
+    }
+    for (const urlDet of detectUrlSecretLiterals(target.url)) {
+      for (const s of urlDet.secrets) secretSet.add(s);
+    }
+    if (
+      targetUrlObj!.protocol === 'http:' &&
+      !isLoopbackHost(targetUrlObj!.hostname) &&
+      headerInfo.authHeaderNames.length > 0
+    ) {
+      const headerList = headerInfo.authHeaderNames.join(', ');
+      if (!opts.allowInsecureHttp) {
+        failProbe(
+          `refusing to send auth header(s) (${headerList}) over plain http:// to non-loopback host "${targetUrlObj!.hostname}". Use https:// or pass --allow-insecure-http`,
+        );
+      }
+      const warnMsg = `warning: sending auth header(s) (${headerList}) over plain http:// to non-loopback host "${targetUrlObj!.hostname}" (non-loopback endpoints MUST use HTTPS)`;
+      notes.push(warnMsg);
+      opts.onWarning?.(warnMsg);
+    }
+  }
+
   let tools: any[] | null = null;
   let statelessOk: boolean | null = null;
   let handshakeOk: boolean | null = null;
@@ -1289,6 +2225,78 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
   let errorCodeOk: boolean | null = null;
   let conn: Connection | null = null;
   let serverCapabilities: Record<string, unknown> | undefined = undefined;
+
+  const isInsufficientScope403 = (attempt: AttemptResult): boolean => {
+    if (attempt.httpStatus !== 403 || !attempt.wwwAuthenticate?.length) return false;
+    const ch = selectChallengeResourceMetadata(attempt.wwwAuthenticate);
+    return ch.error?.toLowerCase() === 'insufficient_scope';
+  };
+
+  const handleAuthChallenge = async (
+    attempt: AttemptResult,
+    status: 401 | 403,
+  ): Promise<ProbeResult> => {
+    if (target.kind !== 'http') {
+      failProbe(`unexpected HTTP ${status} on non-HTTP target: ${attempt.evidence}`);
+    }
+    if (status === 401 && headerInfo.authHeaderNames.length > 0) {
+      failProbe(
+        `authentication failed (HTTP 401 Unauthorized) with supplied auth header(s): ${attempt.evidence}`,
+      );
+    }
+    if (!opts.specChecks || opts.specVersion !== '2026-07-28') {
+      if (status === 403) {
+        const ch = selectChallengeResourceMetadata(attempt.wwwAuthenticate ?? []);
+        const scopeHint = ch.scope ? ` (required scope: ${ch.scope})` : '';
+        failProbe(
+          `server returned HTTP 403 Forbidden insufficient_scope${scopeHint} (${attempt.evidence}). Supply a token with the required scope, or use --spec 2026-07-28 to audit OAuth step-up discovery metadata`,
+        );
+      }
+      failProbe(
+        `server returned HTTP 401 Unauthorized (${attempt.evidence}). Pass -H "Authorization: Bearer env:MCP_TOKEN" to probe tools, or use --spec 2026-07-28 to audit OAuth discovery metadata`,
+      );
+    }
+    const auth = await evaluateHttpAuthCompliance({
+      mcpUrl: (target as { url: string }).url,
+      label,
+      timeoutMs: opts.timeoutMs,
+      challengeStatus: status,
+      wwwAuthenticate: attempt.wwwAuthenticate ?? [],
+      allowInsecureHttp: Boolean(opts.allowInsecureHttp),
+      onWarning: opts.onWarning,
+    });
+    findings.push(...auth.findings);
+    notes.push(...auth.notes);
+    if (status === 403) {
+      const ch = selectChallengeResourceMetadata(attempt.wwwAuthenticate ?? []);
+      const scopePart = ch.scope ? `; required scope: ${ch.scope}` : '';
+      notes.push(
+        `insufficient-scope-tool-probe-skipped: server returned HTTP 403 Forbidden (insufficient_scope${scopePart}); skipped tools/list, server/discover, resource error code, apps, and RPC checks 1-10`,
+      );
+    } else {
+      notes.push(
+        'unauthenticated-tool-probe-skipped: server returned HTTP 401 Unauthorized; skipped tools/list, server/discover, resource error code, apps, and RPC checks 1-10 (pass -H "Authorization: Bearer env:TOKEN" for full probe)',
+      );
+    }
+    return redactProbeResult(
+      {
+        target: label,
+        transport: 'http',
+        specVersion: opts.specVersion,
+        findings,
+        toolCount: 0,
+        tools: [],
+        statelessOk: null,
+        handshakeOk: null,
+        discoverOk: null,
+        errorCodeOk: null,
+        unauthenticated: true,
+        ...(status === 403 ? { insufficientScope: true } : {}),
+        notes,
+      },
+      secretSet,
+    );
+  };
 
   try {
     if (opts.specVersion === '2026-07-28') {
@@ -1298,6 +2306,10 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
       if (st.ok) {
         tools = st.tools!;
         conn = st.conn!;
+      } else if (st.httpStatus === 401) {
+        return await handleAuthChallenge(st, 401);
+      } else if (isInsufficientScope403(st)) {
+        return await handleAuthChallenge(st, 403);
       } else {
         const cl = await tryClassic(target, opts);
         handshakeOk = cl.ok;
@@ -1308,8 +2320,12 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
           if (cl.capabilities) serverCapabilities = cl.capabilities;
           notes.push(`fallback probe: ${cl.evidence}`);
           findings.push(runtimeFinding('requires-initialize-handshake', label, st.evidence));
+        } else if (cl.httpStatus === 401) {
+          return await handleAuthChallenge(cl, 401);
+        } else if (isInsufficientScope403(cl)) {
+          return await handleAuthChallenge(cl, 403);
         } else {
-          throw new ProbeError(
+          failProbe(
             `could not reach the server statelessly (${st.evidence}) nor via the 2025-11-25 initialize handshake (${cl.evidence}) — is it running and speaking MCP?`,
           );
         }
@@ -1317,13 +2333,13 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
 
       // The remaining 2026-07-28 checks run on whichever contact path worked,
       // so even a handshake-only server gets a complete migration report.
-      const disc = await checkServerDiscover(conn, label, opts);
+      const disc = await checkServerDiscover(conn!, label, opts);
       discoverOk = disc.ok;
       if (disc.capabilities) serverCapabilities = disc.capabilities;
       notes.push(disc.note);
       if (disc.finding) findings.push(disc.finding);
 
-      const ec = await checkResourceErrorCode(conn, label, opts);
+      const ec = await checkResourceErrorCode(conn!, label, opts);
       errorCodeOk = ec.ok;
       notes.push(ec.note);
       if (ec.finding) findings.push(ec.finding);
@@ -1332,7 +2348,13 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
       handshakeOk = cl.ok;
       notes.push(`handshake probe: ${cl.evidence}`);
       if (!cl.ok) {
-        throw new ProbeError(`could not connect: ${cl.evidence}`);
+        if (cl.httpStatus === 401) {
+          return await handleAuthChallenge(cl, 401);
+        }
+        if (isInsufficientScope403(cl)) {
+          return await handleAuthChallenge(cl, 403);
+        }
+        failProbe(`could not connect: ${cl.evidence}`);
       }
       tools = cl.tools!;
       conn = cl.conn!;
@@ -1358,7 +2380,7 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
     conn?.close();
   }
 
-  for (const tool of tools) {
+  for (const tool of tools!) {
     if (!tool || typeof tool !== 'object') continue;
     const name = typeof tool.name === 'string' ? tool.name : '(unnamed tool)';
     for (const field of ['inputSchema', 'outputSchema'] as const) {
@@ -1378,17 +2400,20 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
     notes.push(...extra.notes);
   }
 
-  return {
-    target: label,
-    transport: target.kind,
-    specVersion: opts.specVersion,
-    findings,
-    toolCount: tools.length,
-    tools,
-    statelessOk,
-    handshakeOk,
-    discoverOk,
-    errorCodeOk,
-    notes,
-  };
+  return redactProbeResult(
+    {
+      target: label,
+      transport: target.kind,
+      specVersion: opts.specVersion,
+      findings,
+      toolCount: tools!.length,
+      tools: tools!,
+      statelessOk,
+      handshakeOk,
+      discoverOk,
+      errorCodeOk,
+      notes,
+    },
+    secretSet,
+  );
 }
