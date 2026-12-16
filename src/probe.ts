@@ -789,6 +789,27 @@ export interface ParsedProbeHeaders {
   authHeaderNames: string[];
 }
 
+export function expandDollarEnvTokens(raw: string, lookup: (varName: string) => string): string {
+  const prefix = '${env:';
+  let cursor = 0;
+  let out = '';
+  while (cursor < raw.length) {
+    const start = raw.indexOf(prefix, cursor);
+    if (start === -1) {
+      out += raw.slice(cursor);
+      break;
+    }
+    const end = raw.indexOf('}', start + prefix.length);
+    if (end === -1) {
+      out += raw.slice(cursor);
+      break;
+    }
+    out += raw.slice(cursor, start) + lookup(raw.slice(start + prefix.length, end).trim());
+    cursor = end + 1;
+  }
+  return out;
+}
+
 function resolveHeaderEnvValue(
   headerName: string,
   rawVal: string,
@@ -827,8 +848,7 @@ function resolveHeaderEnvValue(
     }
   }
   if (rawVal.includes('${env:')) {
-    const expanded = rawVal.replace(/\$\{env:([^}]*)\}/g, (_m, v: string) => lookup(v.trim()));
-    return { value: expanded, resolvedVars };
+    return { value: expandDollarEnvTokens(rawVal, (v) => lookup(v)), resolvedVars };
   }
   return { value: rawVal, resolvedVars };
 }

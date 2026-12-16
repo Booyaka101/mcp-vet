@@ -10,14 +10,14 @@
  */
 import { Command } from 'commander';
 import { SPEC_VERSIONS, SpecVersion } from './types';
-import { parseProbeHeaders, probeServer, ProbeError, ProbeTarget } from './probe';
+import { expandDollarEnvTokens, parseProbeHeaders, probeServer, ProbeError, ProbeTarget } from './probe';
 import { acquireOAuthToken, discoverForLogin, OAuthLoginFlow } from './oauth-login';
 import { redactSecretsInText } from './security';
 import { reportProbeTerminal, emitSubcommandOutput } from './reporters';
 import { FailOn } from './config';
 
 const FAILON_VALUES: FailOn[] = ['breaking', 'any', 'none'];
-const OAUTH_FLOW_VALUES: OAuthLoginFlow[] = ['auto', 'browser', 'device'];
+const FLOW_CHOICES: OAuthLoginFlow[] = ['auto', 'browser', 'device'];
 
 function fail(msg: string): never {
   console.error(`mcp-vet: ${msg}`);
@@ -43,9 +43,7 @@ function resolveOAuthClientSecret(raw: string): string {
     return resolved;
   };
   if (raw.startsWith('env:')) return expandOne(raw.slice(4));
-  return raw.includes('${env:')
-    ? raw.replace(/\$\{env:([^}]*)\}/g, (_match, expr: string) => expandOne(expr))
-    : raw;
+  return raw.includes('${env:') ? expandDollarEnvTokens(raw, expandOne) : raw;
 }
 
 export async function runProbeCli(argv: string[]): Promise<number> {
@@ -83,7 +81,7 @@ export async function runProbeCli(argv: string[]): Promise<number> {
     )
     .option(
       '--oauth-flow <flow>',
-      `interactive OAuth flow for --oauth-login: ${OAUTH_FLOW_VALUES.join(' | ')}`,
+      `interactive OAuth flow for --oauth-login: ${FLOW_CHOICES.join(' | ')}`,
       'auto',
     )
     .option(
@@ -171,21 +169,19 @@ export async function runProbeCli(argv: string[]): Promise<number> {
   }
   const failOn = opts.failOn as FailOn;
 
-  if (!OAUTH_FLOW_VALUES.includes(opts.oauthFlow as OAuthLoginFlow)) {
-    fail(`invalid --oauth-flow "${opts.oauthFlow}". Valid: ${OAUTH_FLOW_VALUES.join(', ')}`);
+  if (!FLOW_CHOICES.includes(opts.oauthFlow as OAuthLoginFlow)) {
+    fail('invalid --oauth-flow value (expected auto, browser, or device).');
   }
   const oauthFlow = opts.oauthFlow as OAuthLoginFlow;
 
   const oauthRedirectPort = Number(opts.oauthRedirectPort);
   if (!Number.isInteger(oauthRedirectPort) || oauthRedirectPort < 0 || oauthRedirectPort > 65535) {
-    fail(
-      `invalid --oauth-redirect-port "${opts.oauthRedirectPort}" (need an integer between 0 and 65535).`,
-    );
+    fail('invalid --oauth-redirect-port (need an integer between 0 and 65535).');
   }
 
   const oauthTimeoutMs = Number(opts.oauthTimeout);
   if (!Number.isFinite(oauthTimeoutMs) || oauthTimeoutMs <= 0) {
-    fail(`invalid --oauth-timeout "${opts.oauthTimeout}" (need a positive number of milliseconds).`);
+    fail('invalid --oauth-timeout (need a positive number of milliseconds).');
   }
 
   let parsedHeaders: ReturnType<typeof parseProbeHeaders> | undefined;
