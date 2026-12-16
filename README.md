@@ -535,11 +535,20 @@ The stateless verdict is **cross-checked** before it becomes a violation: `requi
 
 ### `--spec 2026-07-28` — the extra compliance suite
 
-`--spec` is a shorthand for `--spec-version` that **also** runs fourteen additional wire-level checks *on top of* the ones above. `--spec 2026-07-28` vets against the new revision **and** adds the suite; plain `--spec-version 2026-07-28` is unchanged and never runs it, so existing CI invocations keep their exact behavior.
+`--spec` is a shorthand for `--spec-version` that **also** runs twenty-one additional wire-level checks *on top of* the ones above. `--spec 2026-07-28` vets against the new revision **and** adds the suite; plain `--spec-version 2026-07-28` is unchanged and never runs it, so existing CI invocations keep their exact behavior.
 
 ```bash
 # full readiness AND the extra compliance suite
 npx @booyaka/mcp-vet probe --spec 2026-07-28 node ./dist/server.js
+
+# audit an OAuth 2.1 protected remote MCP server unauthenticated (graceful HTTP 401/403 completion)
+npx @booyaka/mcp-vet probe --spec 2026-07-28 https://api.example.com/mcp
+
+# authenticate with a bearer token from an environment variable for the full tool + SEC_* + RPC probe
+MCP_TOKEN=... npx @booyaka/mcp-vet probe --spec 2026-07-28 -H "Authorization: Bearer env:MCP_TOKEN" https://api.example.com/mcp
+
+# acquire a token interactively via OAuth 2.1 CIMD + PKCE S256 browser callback or RFC 8628 device grant
+npx @booyaka/mcp-vet probe --spec 2026-07-28 --oauth-login --oauth-client-id https://client.example/meta.json https://api.example.com/mcp
 ```
 
 | ID | Severity | What it checks |
@@ -555,19 +564,56 @@ npx @booyaka/mcp-vet probe --spec 2026-07-28 node ./dist/server.js
 | `missing-cacheable-fields` | 🟡 WARN | the cacheable list results must carry `ttlMs` and a `cacheScope` of `"public"` or `"private"` (SEP-2549) |
 | `legacy-error-code-renumbered` | 🔴 ERROR | sends an unsupported `protocolVersion` and flags a server still answering `-32001` / `-32003` / `-32004` instead of `-32020` / `-32021` / `-32022` |
 | `ping-still-answered` | 🟡 WARN | sends a `ping` and flags a server that returns a **result** instead of `-32601` — the method is removed |
-| `dcr-still-advertised` | 🟡 WARN | fetches the authorization-server metadata (RFC 9728 protected-resource lookup, then RFC 8414, falling back to the MCP origin) and flags one that still advertises `registration_endpoint` with **no** `client_id_metadata_document_supported` alternative — DCR is Deprecated in favour of Client ID Metadata Documents (PR #2858) |
-| `auth-metadata-missing-iss` | 🟡 WARN | flags authorization-server metadata that omits `authorization_response_iss_parameter_supported` — clients cannot rely on the RFC 9207 `iss` mix-up protection SEP-2468 requires them to validate |
+| `auth-missing-resource-metadata` | 🔴 ERROR | on HTTP `401` or `403 insufficient_scope`, checks `WWW-Authenticate: Bearer resource_metadata="..."` (RFC 9728) ahead of `/.well-known/oauth-protected-resource` fallbacks and flags endpoints lacking valid Protected Resource Metadata, missing a non-empty `authorization_servers` array, or failing canonical RFC 9728 section 3.3 `resource` URI matching (lowercase scheme/host, default `:443`/`:80` port stripping, fragment rejection, trailing-slash normalization, and exact or hierarchical parent path matching) |
+| `auth-insecure-resource-metadata` | 🔴 ERROR | flags a discovered `WWW-Authenticate` `resource_metadata` URL that uses plain `http://` on a non-loopback host (`localhost`, `127.0.0.0/8`, and `[::1]` exempt) and refuses to fetch it unless `--allow-insecure-http` is explicitly set (never forwarding auth headers either way) |
+| `auth-unsupported-bearer-method` | 🔴 ERROR | flags Protected Resource Metadata that advertises `bearer_methods_supported` without `"header"`, violating RFC 6750 and MCP OAuth 2.1 Authorization header requirements |
+| `auth-scope-mismatch` | 🟡 WARN | validates `WWW-Authenticate` `scope="..."` values against Protected Resource Metadata `scopes_supported` (falling back to discovered Authorization Server `scopes_supported` when PRM omits it) and flags any challenged scope not listed |
+| `auth-insufficient-scope-missing-scope` | 🟡 WARN | flags an HTTP `403` `WWW-Authenticate` `error="insufficient_scope"` step-up challenge that omits a non-empty `scope="..."` parameter |
+| `auth-missing-pkce-s256` | 🔴 ERROR | audits **every** valid unique issuer in `authorization_servers[]` (RFC 8414 / OpenID Connect Discovery) and flags any Authorization Server omitting `code_challenge_methods_supported` containing `"S256"` (identifying the failing issuer URL) |
+| `auth-missing-cimd` | 🟡 WARN | flags standalone Authorization Server metadata (without `registration_endpoint`) across every audited issuer that omits `"client_id_metadata_document_supported": true` |
+| `dcr-still-advertised` | 🟡 WARN | audits every unique issuer in `authorization_servers[]` (RFC 9728 protected-resource lookup, then RFC 8414 / OIDC discovery, falling back to the MCP origin) and flags any Authorization Server still advertising `registration_endpoint` with **no** `client_id_metadata_document_supported` alternative, because DCR is Deprecated in favour of Client ID Metadata Documents (PR #2858) |
+| `auth-metadata-missing-iss` | 🟡 WARN | flags authorization-server metadata for any audited issuer that omits or mismatches `issuer` (RFC 8414 §3.3) or omits `authorization_response_iss_parameter_supported`, because clients cannot rely on the RFC 9207 `iss` mix-up protection SEP-2468 requires them to validate |
 | `legacy-sse-transport` | 🟡 WARN | issues a fresh `GET` on the endpoint with `Accept: text/event-stream` after the standard probe completes, and flags a server whose answer is a 2xx `text/event-stream` stream that actually delivers an `event: endpoint` frame — the legacy two-endpoint HTTP+SSE transport (Deprecated, SEP-2596; the GET endpoint itself is removed by SEP-2575). A 405/404/non-SSE/JSON answer is a clean note; an SSE stream that never names an endpoint before `--timeout` is inconclusive, never a violation. Skipped for **stdio** targets |
+
+#### Probing OAuth 2.1 protected servers (`-H, --header`, `--oauth-login`, and graceful `401` / `403`)
+
+When `mcp-vet probe --spec 2026-07-28` hits an unauthenticated HTTP `401 Unauthorized` response, or an HTTP `403 Forbidden` step-up challenge carrying `WWW-Authenticate: Bearer error="insufficient_scope"` (even when a valid bearer token was supplied via `-H`), it skips `tools/list`, `server/discover`, `resources/read`, and RPC checks 1-10 (recording `unauthenticated-tool-probe-skipped` or `insufficient-scope-tool-probe-skipped`), parses `resource_metadata="..."` and `scope="..."` from `WWW-Authenticate` ahead of `/.well-known/oauth-protected-resource` fallbacks, enforces HTTPS on non-loopback `resource_metadata` URLs, verifies canonical RFC 9728 section 3.3 `resource` URI matching, checks `bearer_methods_supported`, audits every unique issuer in `authorization_servers[]`, validates challenged scopes against `scopes_supported`, never forwards auth headers to PRM or AS metadata endpoints, and exits according to `--fail-on`:
+
+```text
+mcp-vet probe -- http://127.0.0.1:53622/mcp · spec 2026-07-28 · http · 0 tool(s) listed
+  stateless probe: stateless tools/list was rejected: -401 HTTP 401 unauthorized: Bearer token required
+  401 challenge: WWW-Authenticate (Bearer) resource_metadata: http://127.0.0.1:53622/.well-known/oauth-protected-resource/mcp, scope: mcp:tools
+  protected-resource-metadata: passed - discovered via WWW-Authenticate resource_metadata (http://127.0.0.1:53622/.well-known/oauth-protected-resource/mcp); authorization_servers: http://127.0.0.1:53621
+  dcr-still-advertised: clean (http://127.0.0.1:53621) - no registration_endpoint advertised
+  auth-missing-cimd: passed (http://127.0.0.1:53621) - client_id_metadata_document_supported: true
+  auth-metadata-missing-iss: passed (http://127.0.0.1:53621) - issuer matches and authorization_response_iss_parameter_supported: true
+  auth-missing-pkce-s256: passed (http://127.0.0.1:53621) - code_challenge_methods_supported includes S256
+  unauthenticated-tool-probe-skipped: server returned HTTP 401 Unauthorized; skipped tools/list, server/discover, resource error code, apps, and RPC checks 1-10 (pass -H "Authorization: Bearer env:TOKEN" for full probe)
+✔ no auth-discovery violations: OAuth 2.1 protected resource and authorization server metadata passed 2026-07-28 checks (tool/RPC checks skipped due to HTTP 401)
+```
+
+Pass repeatable `-H, --header <Name: value>` flags (supporting `Bearer env:VAR`, `env:VAR`, `${env:VAR}`, or literals) to run the complete authenticated probe (`tools/list`, schema dialect, `SEC_*`, MCP Apps, and RPC checks). Auth headers are refused over plain `http://` to non-loopback hosts unless `--allow-insecure-http` is set, are never sent to PRM or AS metadata endpoints, and secret values are masked with `[REDACTED]` across terminal output, `--json`, `--sarif`, and operational errors.
+
+To acquire an OAuth 2.1 access token interactively before probing (without hand-copying tokens), pass `--oauth-login` with `--oauth-client-id <id>` (a hosted CIMD HTTPS URL or registered `client_id`):
+
+- `--oauth-login`: discover PRM and AS metadata and obtain an OAuth 2.1 access token before probing (HTTP/HTTPS targets only; cannot be combined with `-H "Authorization: ..."`).
+- `--oauth-client-id <id>`: OAuth `client_id` (CIMD HTTPS URL or registered client id) for `--oauth-login`.
+- `--oauth-client-secret <secret>`: optional `client_secret` for confidential clients (supports `env:VAR` and `${env:VAR}` so secrets stay out of argv).
+- `--oauth-flow <auto|browser|device>`: interactive flow selector (default `auto`: uses PKCE `S256` browser loopback callback when an authorization endpoint is present, or RFC 8628 Device Authorization Grant when `device_authorization_endpoint` is preferred/selected).
+- `--oauth-scope <scopes>`: optional space- or comma-separated scopes to request.
+- `--oauth-redirect-port <port>`: loopback port for the browser callback listener (`0..65535`, default `0` ephemeral).
+- `--oauth-timeout <ms>`: interactive login timeout in milliseconds (default `120000`).
+
+`--oauth-login` enforces mandatory PKCE `S256` support in AS metadata before launching any browser or device flow, sends RFC 8707 `resource` on authorization, device, and token requests, verifies `state` in constant time and RFC 9207 `iss` on callbacks, refuses plain `http://` on non-loopback OAuth endpoints unless `--allow-insecure-http` is set, and redacts all acquired tokens, verifiers, authorization codes, and client secrets from every output surface.
 
 Every one of these is cross-checked the same way the rest of the probe is — an
 inconclusive outcome is reported as a note, never as a violation, and a dead or
-non-MCP server is an operational error (exit 2). The two auth-metadata checks
+non-MCP server is an operational error (exit 2). The OAuth metadata checks
 specifically: stdio targets skip them (well-known metadata is an HTTP concern),
-and a server that advertises no OAuth metadata at all is an inconclusive note —
-many MCP servers use no OAuth, and that is not a violation. The two `stateless-*` checks
+and an unauthenticated `200` server that advertises no OAuth metadata at all is an inconclusive note (many MCP servers use no OAuth, and that is not a violation). The two `stateless-*` checks
 specifically: a server that answers a stateless, session-less, handshake-less `tools/list` passes both; one that rejects it is classified by *why* — a `session` error trips `stateless-no-session`, an `uninitialized` error trips `stateless-no-init` (a session rejection trips both, since a sessionful server is also not answering the first request directly). The two `deprecated-sampling` / `deprecated-logging` checks watch for server→client traffic for a short window (up to the spec's 5 s, bounded by `--timeout`) and report only what the server actually sends — a server that never samples or logs stays clean. The suite runs on its own fresh connection after the standard probe completes, so the ERROR checks above are unaffected.
 
-Probe findings use the same report formats as the scan: `--json` (machine-readable array on stdout) and `--sarif [file]` (SARIF 2.1.0 — `ERROR` maps to `error`, `WARN` to `warning`), plus `--fail-on breaking|any|none` (default `breaking`: exit 1 only on `ERROR`), `--timeout <ms>` (default 8000, also the hang-detection window), `--no-security` (skip `SEC_*` tool-metadata checks), `--quiet`, and `--color`/`--no-color`.
+Probe findings use the same report formats as the scan: `--json` (machine-readable array on stdout) and `--sarif [file]` (SARIF 2.1.0, where `ERROR` maps to `error` and `WARN` to `warning`), plus `-H, --header <Name: value>` (repeatable), `--allow-insecure-http`, `--oauth-login` (with `--oauth-client-id`, `--oauth-client-secret`, `--oauth-flow`, `--oauth-scope`, `--oauth-redirect-port`, `--oauth-timeout`), `--fail-on breaking|any|none` (default `breaking`: exit 1 only on `ERROR`), `--timeout <ms>` (default 8000, also the hang-detection window), `--no-security` (skip `SEC_*` tool-metadata checks), `--no-apps` (skip `app-*` MCP Apps checks), `--quiet`, and `--color`/`--no-color`.
 
 Try it against the official reference server — the July 2026 `@modelcontextprotocol/server-everything` (beta 2026-07-28 SDK) answers stateless requests and already returns the new `-32602` resource error code, but it does not implement `server/discover` yet and its tool schemas still declare draft-07 — `probe` reports exactly that (1 ERROR, 13 WARN):
 
@@ -849,7 +895,7 @@ mcp.json:3  ERROR  SEC_TOOL_PIN_MISMATCH [high]
 See https://modelcontextprotocol.io/specification/2026-07-28/basic/security_best_practices and https://blog.modelcontextprotocol.io/posts/2026-07-28-release-candidate/
 ```
 
-`audit` supports `--spec-version <2025-11-25|2026-07-28>`, `--timeout <ms>`, `--only <rules>`, `--disable <rules>`, `--config <path>`, `--no-security`, `--fail-on <breaking|any|none>`, `--json`, `--sarif [file]`, `--color` / `--no-color`, and `--quiet`. It also reads `.mcpvetrc.json` (`failOn`, `security`, `only`, `disable`) when present, expands `${env:VAR}` and `${VAR}` placeholders at `--probe` time without leaking secret values, and skips `disabled: true` entries without triggering false pin removal alerts.
+`audit` supports `--spec-version <2025-11-25|2026-07-28>`, `--timeout <ms>`, `--allow-insecure-http`, `--only <rules>`, `--disable <rules>`, `--config <path>`, `--no-security`, `--fail-on <breaking|any|none>`, `--json`, `--sarif [file]`, `--color` / `--no-color`, and `--quiet`. It reads `.mcpvetrc.json` (`failOn`, `security`, `only`, `disable`) when present and skips `disabled: true` entries without triggering false pin removal alerts. During `--probe`, static client `headers` configured on HTTP servers are expanded safely (`${env:VAR}`, `${VAR}`, `env:VAR`, `Bearer env:VAR`, plus `${workspaceFolder}` and `${userHome}`) with CR/LF/NUL control-character validation; unset or empty referenced env vars record a per-server failure note without sending literal placeholders or aborting sibling servers. Auth headers configured for non-loopback plain `http://` servers are refused by default unless `--allow-insecure-http` is explicitly passed (emitting warnings on stderr unless `--quiet`), are never forwarded to `.well-known` metadata endpoints, and every expanded secret value is redacted across terminal output, notes, findings, `--json`, `--sarif`, and pin lockfiles.
 
 ## MCP Apps validation (`MCP_APP_*`, added in 0.18.0)
 
@@ -1145,7 +1191,7 @@ const result = scan(['./src'], {
 console.log(result.tsSdkStatus); // { mode, evaluated, v1?, half?, undetermined }
 ```
 
-Also exported: `renderJson` / `renderMarkdown` / `renderSarif` / `reportAuditTerminal`, the rule registries `RULES` / `PY_SDK_RULES` / `TS_SDK_RULES` / `PLUGIN_RULES` / `RUNTIME_RULES` / `SECURITY_RULES` / `AUDIT_RULES` / `APP_RULES`, `SECURITY_BEST_PRACTICES_URL`, `EXT_APPS_SPEC_URL`, `GHSA_H9J8_URL`, the client-audit & pinning APIs (`auditClients`, `discoverClientConfigCandidates`, `DEFAULT_PIN_FILE`, `PIN_MUTABLE_FIELDS`, `canonicalJson`, `extractCanonicalTool`, `hashToolDefinition`, `loadPinFile`, `savePinFile`, `verifyToolPins`, `ClientAuditError`, `PinFileError`), the detectors `detectMcpSdk` / `detectTsSdk` / `classifySpecifier` / `npmRangeFloor` / `clearSdkDetectionCache`, the MCP Apps validators (`isValidUiResourceUri`, `isValidMcpAppMimeType`, `classifyCspOrigin`, `validateCspConfig`, `validateAppDomain`, `inspectAppHtml`, `applyAppRules`, `inspectProbeApps`), the security and URL helpers `inspectTextSecurity` / `inspectToolMetadata` / `inspectHiddenUnicodeLines` / `inspectCrossServerShadowing` / `detectConfigSecretLiteral` / `detectUrlSecretLiterals` / `detectArgsSecretLiterals` / `redactSecretsInText` / `sanitizeExcerpt` / `remoteUrlIssue` / `isLoopbackHost`, and the `Finding` / `PatternId` / `PySdkRuleId` / `TsSdkRuleId` / `SecurityRuleId` / `AuditRuleId` / `AppRuleId` / `ViolationId` / `PySdkMode` / `TsSdkMode` / `Severity` / `Confidence` types (plus `ALL_SECURITY_RULE_IDS`, `ALL_AUDIT_RULE_IDS`, and `ALL_APP_RULE_IDS`).
+Also exported: `renderJson` / `renderMarkdown` / `renderSarif` / `reportAuditTerminal`, the rule registries `RULES` / `PY_SDK_RULES` / `TS_SDK_RULES` / `PLUGIN_RULES` / `RUNTIME_RULES` / `SECURITY_RULES` / `AUDIT_RULES` / `APP_RULES`, `SECURITY_BEST_PRACTICES_URL`, `EXT_APPS_SPEC_URL`, `GHSA_H9J8_URL`, `AUTH_SPEC_URL`, `AUTH_DISCOVERY_SPEC_URL`, `AUTH_CLIENT_REG_SPEC_URL`, `AUTH_SECURITY_SPEC_URL`, `RFC_9728_URL`, the runtime probe helpers (`probeServer`, `ProbeError`, `targetLabel`, `parseProbeHeaders`, `parseWwwAuthenticateChallenges`, `canonicalizeResourceUri`, `matchCanonicalResourceUri`), the OAuth 2.1 login helpers (`generatePkcePair`, `generateOAuthState`, `discoverForLogin`, `acquireOAuthToken`, plus the `OAuthLoginFlow` / `OAuthLoginOptions` / `OAuthLoginResult` / `OAuthLoginDiscoveryResult` / `DiscoverForLoginOptions` / `PkcePair` types), the client-audit & pinning APIs (`auditClients`, `discoverClientConfigCandidates`, `DEFAULT_PIN_FILE`, `PIN_MUTABLE_FIELDS`, `canonicalJson`, `extractCanonicalTool`, `hashToolDefinition`, `loadPinFile`, `savePinFile`, `verifyToolPins`, `ClientAuditError`, `PinFileError`), the detectors `detectMcpSdk` / `detectTsSdk` / `classifySpecifier` / `npmRangeFloor` / `clearSdkDetectionCache`, the MCP Apps validators (`isValidUiResourceUri`, `isValidMcpAppMimeType`, `classifyCspOrigin`, `validateCspConfig`, `validateAppDomain`, `inspectAppHtml`, `applyAppRules`, `inspectProbeApps`), the security and URL helpers `inspectTextSecurity` / `inspectToolMetadata` / `inspectHiddenUnicodeLines` / `inspectCrossServerShadowing` / `detectConfigSecretLiteral` / `detectUrlSecretLiterals` / `detectArgsSecretLiterals` / `redactSecretsInText` / `sanitizeExcerpt` / `remoteUrlIssue` / `isLoopbackHost`, and the `Finding` / `PatternId` / `PySdkRuleId` / `TsSdkRuleId` / `SecurityRuleId` / `AuditRuleId` / `AppRuleId` / `ViolationId` / `PySdkMode` / `TsSdkMode` / `Severity` / `Confidence` types (plus `ALL_SECURITY_RULE_IDS`, `ALL_AUDIT_RULE_IDS`, and `ALL_APP_RULE_IDS`).
 
 ## Requirements
 
@@ -1157,7 +1203,7 @@ Also exported: `renderJson` / `renderMarkdown` / `renderSarif` / `reportAuditTer
 ```bash
 npm install      # installs deps and builds (via prepare)
 npm run build    # tsc -> dist/ + copies the Python script
-npm test         # builds, then runs the Node.js built-in test runner (250 tests)
+npm test         # builds, then runs the Node.js built-in test runner across all 9 test files
 ```
 
 Test fixtures live in `test/fixtures/` (dirty TS + Python servers including `dirty/` with one instance of every final-changelog pattern, a `clean/` server with zero violations, `negatives/` true-negatives incl. the plain-OAuth pair locking the auth-rule context gate, an `auth/` worked example + its migrated twin, an `sse/` directory covering the deprecated HTTP+SSE transport in both SDKs plus the hand-rolled two-endpoint shape, a `confidence/` gradient, and `suppress/` cases). Runtime-probe fixtures live in `test/probe-fixtures/` — minimal stdio + Streamable-HTTP MCP servers: one returning draft-07 schemas, one requiring the initialize handshake, one fully migrated 2026-07-28-native (stateless + `server/discover` + `-32602`), a `server-partial.mjs` with one deliberate migration defect per mode (`legacy-error-code` / `no-discover` / `bad-discover`), the HTTP fixture's `auth-legacy` / `auth-migrated` modes serving RFC 8414 metadata for the two auth checks, and `server-poisoned.mjs` covering `SEC_TOOL_POISONING`, `SEC_HIDDEN_UNICODE`, and `SEC_SENSITIVE_PATH_EXFIL`.

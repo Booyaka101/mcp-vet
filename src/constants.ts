@@ -88,6 +88,16 @@ export const EXT_APPS_SPEC_URL = 'https://modelcontextprotocol.io/extensions/app
 export const GHSA_H9J8_URL =
   'https://github.com/modelcontextprotocol/ext-apps/security/advisories/GHSA-h9j8-vj8g-v3gg';
 
+/** MCP 2026-07-28 HTTP authorization specification & RFC 9728 (re-verified 2026-12-16). */
+export const AUTH_SPEC_URL = 'https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization';
+export const AUTH_DISCOVERY_SPEC_URL =
+  'https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/authorization-server-discovery';
+export const AUTH_CLIENT_REG_SPEC_URL =
+  'https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration';
+export const AUTH_SECURITY_SPEC_URL =
+  'https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/security-considerations';
+export const RFC_9728_URL = 'https://datatracker.ietf.org/doc/html/rfc9728';
+
 /**
  * 2026-07-28 changes that are real but NOT reliably detectable by static token
  * analysis — surfaced to the user so the tool is honest about its scope rather

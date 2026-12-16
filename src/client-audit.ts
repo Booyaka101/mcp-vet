@@ -45,6 +45,8 @@ export interface ClientAuditOptions {
   platform?: NodeJS.Platform;
   /** Opt in to spawning stdio servers / contacting remote servers. */
   probe?: boolean;
+  /** Allow sending auth headers over plain http:// to non-loopback hosts during --probe. */
+  allowInsecureHttp?: boolean;
   /** Write or update SHA-256 tool pins in this lockfile (requires `probe: true`). */
   pinFile?: string;
   /** Verify live tool hashes against this pin lockfile (requires `probe: true`). */
@@ -61,6 +63,8 @@ export interface ClientAuditOptions {
   disabled?: Set<ViolationId>;
   /** Optional hook called immediately before probing active servers. */
   onBeforeProbe?: (servers: ConfiguredServer[]) => void;
+  /** Optional callback for runtime probe warnings (such as insecure HTTP auth headers). */
+  onWarning?: (message: string) => void;
 }
 
 export interface DiscoveredConfig {
@@ -436,6 +440,116 @@ function projectRootForConfig(absConfigPath: string, fallbackCwd: string): strin
 }
 
 const ENV_SECRET_HINT_RE = /token|secret|key|pass|pwd|auth|cred|bearer|pat/i;
+const HEADER_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const ENV_IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const AUTH_HEADER_EXACT_RE =
+  /^(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)$/i;
+const HEADER_AUTH_SCHEME_RE = /^(Bearer|Basic|Token|ApiKey)\s+(.+)$/i;
+
+function expandClientHeaders(
+  rec: Record<string, string> | undefined,
+  projectRoot: string,
+  homeDir: string,
+  extraSecrets: Set<string>,
+): Record<string, string> | undefined {
+  if (!rec) return undefined;
+  const expanded: Record<string, string> = {};
+
+  for (const [rawName, rawVal] of Object.entries(rec)) {
+    const name = rawName.trim();
+    if (!name || /[\r\n\0]/.test(rawName) || !HEADER_TOKEN_RE.test(name)) {
+      throw new ProbeError(`invalid header name "${sanitizeExcerpt(rawName)}" in client config`);
+    }
+    if (/[\r\n\0]/.test(rawVal)) {
+      throw new ProbeError(
+        `header "${sanitizeExcerpt(name)}" contains invalid CR/LF/NUL control characters`,
+      );
+    }
+
+    const bindings: { varName: string; value: string }[] = [];
+    const lookupVar = (rawVar: string): string => {
+      const varName = rawVar.trim();
+      if (!ENV_IDENTIFIER_RE.test(varName)) {
+        throw new ProbeError(
+          `header "${sanitizeExcerpt(name)}" references invalid environment variable "${sanitizeExcerpt(varName)}"`,
+        );
+      }
+      const resolved = process.env[varName];
+      if (resolved === undefined || resolved.trim() === '') {
+        throw new ProbeError(
+          `header "${sanitizeExcerpt(name)}" references unset or empty environment variable "${varName}"`,
+        );
+      }
+      if (/[\r\n\0]/.test(resolved)) {
+        throw new ProbeError(
+          `environment variable "${varName}" used by header "${sanitizeExcerpt(name)}" contains invalid CR/LF/NUL control characters`,
+        );
+      }
+      bindings.push({ varName, value: resolved });
+      return resolved;
+    };
+
+    const trimmedRaw = rawVal.trim();
+    let value: string;
+    let usedSchemeEnv = false;
+
+    if (trimmedRaw.startsWith('env:')) {
+      value = lookupVar(trimmedRaw.slice(4));
+    } else {
+      const schemeEnv = /^(\S+)\s+env:(.*)$/.exec(trimmedRaw);
+      if (schemeEnv) {
+        usedSchemeEnv = true;
+        value = `${schemeEnv[1]} ${lookupVar(schemeEnv[2])}`;
+      } else {
+        value = rawVal.replace(
+          /\$\{(env:([^}]*)|([A-Za-z_][A-Za-z0-9_]*))\}/g,
+          (_match, _whole, envArg: string | undefined, bareVar: string | undefined) => {
+            if (envArg !== undefined) return lookupVar(envArg);
+            if (bareVar === 'workspaceFolder') return projectRoot;
+            if (bareVar === 'userHome') return homeDir;
+            return lookupVar(bareVar!);
+          },
+        );
+      }
+    }
+
+    if (/[\r\n\0]/.test(value)) {
+      throw new ProbeError(
+        `expanded header "${sanitizeExcerpt(name)}" contains invalid CR/LF/NUL control characters`,
+      );
+    }
+
+    const trimmedVal = value.trim();
+    const schemeParts = HEADER_AUTH_SCHEME_RE.exec(trimmedVal);
+    const literalDet = detectConfigSecretLiteral(name, trimmedVal);
+    const isSensitive =
+      usedSchemeEnv ||
+      AUTH_HEADER_EXACT_RE.test(name) ||
+      ENV_SECRET_HINT_RE.test(name) ||
+      schemeParts !== null ||
+      literalDet !== null ||
+      bindings.some((b) => ENV_SECRET_HINT_RE.test(b.varName));
+
+    if (isSensitive) {
+      if (trimmedVal.length >= 4) extraSecrets.add(trimmedVal);
+      if (schemeParts && schemeParts[2].trim().length >= 4) {
+        extraSecrets.add(schemeParts[2].trim());
+      }
+      for (const b of bindings) {
+        if (b.value.length >= 4) extraSecrets.add(b.value);
+      }
+      if (literalDet) {
+        for (const s of literalDet.secrets) {
+          if (s.length >= 4) extraSecrets.add(s);
+        }
+      }
+    }
+
+    expanded[name] = value;
+  }
+
+  return expanded;
+}
 
 function expandRuntimeValue(
   val: string,
@@ -515,7 +629,7 @@ function buildProbeTarget(
     };
   }
   const url = expandRuntimeValue(srv.url!, projRoot, homeDir, extraSecrets, 'url');
-  const headers = expandRuntimeMap(srv.headers, projRoot, homeDir, extraSecrets);
+  const headers = expandClientHeaders(srv.headers, projRoot, homeDir, extraSecrets);
   return {
     kind: 'http',
     url,
@@ -966,23 +1080,36 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
   }
 
   for (const s of activeServers) {
-    const target = buildProbeTarget(s, cwd, homeDir, knownSecrets);
     try {
+      const target = buildProbeTarget(s, cwd, homeDir, knownSecrets);
       const probeRes = await probeServer(target, {
         specVersion,
         timeoutMs,
         security: securityActive,
+        allowInsecureHttp: Boolean(opts.allowInsecureHttp),
+        extraSecrets: knownSecrets,
+        onWarning: (msg) => {
+          const cleanMsg = redactSecretsInText(msg, knownSecrets);
+          notes.push(cleanMsg);
+          opts.onWarning?.(cleanMsg);
+        },
       });
+      const safeTarget = redactSecretsInText(s.redactedTarget, knownSecrets);
       probedServers.push({
         client: s.client,
         configFile: s.configFile,
         serverName: s.serverName,
         transport: s.transport,
-        target: s.redactedTarget,
+        target: safeTarget,
         toolCount: probeRes.toolCount,
         ok: true,
       });
-      notes.push(`probed "${s.serverName}" (${s.configFile}): ${probeRes.toolCount} tool(s) listed`);
+      notes.push(
+        redactSecretsInText(
+          `probed "${s.serverName}" (${s.configFile}): ${probeRes.toolCount} tool(s) listed`,
+          knownSecrets,
+        ),
+      );
 
       for (const f of probeRes.findings) {
         if (!isRuleEnabled(f.patternId)) continue;
@@ -1028,7 +1155,7 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
         line: s.line,
         serverName: s.serverName,
         transport: s.transport,
-        target: s.redactedTarget,
+        target: safeTarget,
         tools: probeRes.tools,
       });
     } catch (err) {
@@ -1036,17 +1163,23 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
         err instanceof ProbeError ? err.message : (err as Error).message,
         knownSecrets,
       );
+      const safeTarget = redactSecretsInText(s.redactedTarget, knownSecrets);
       probedServers.push({
         client: s.client,
         configFile: s.configFile,
         serverName: s.serverName,
         transport: s.transport,
-        target: s.redactedTarget,
+        target: safeTarget,
         toolCount: 0,
         ok: false,
         error: msg,
       });
-      notes.push(`probe failed for "${s.serverName}" (${s.configFile}): ${msg}`);
+      notes.push(
+        redactSecretsInText(
+          `probe failed for "${s.serverName}" (${s.configFile}): ${msg}`,
+          knownSecrets,
+        ),
+      );
       liveToolsList.push({
         client: s.client,
         configAbsPath: s.absPath,
@@ -1054,7 +1187,7 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
         line: s.line,
         serverName: s.serverName,
         transport: s.transport,
-        target: s.redactedTarget,
+        target: safeTarget,
         tools: [],
         probeFailed: true,
       });
@@ -1065,10 +1198,15 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
     const seenShadow = new Set<string>();
     const pushShadow = (list: Finding[]) => {
       for (const f of list) {
-        const key = `${f.file}|${f.line}|${f.patternId}|${f.severity}|${f.before}`;
+        const redacted: Finding = {
+          ...f,
+          explanation: redactSecretsInText(f.explanation, knownSecrets),
+          before: redactSecretsInText(f.before, knownSecrets),
+        };
+        const key = `${redacted.file}|${redacted.line}|${redacted.patternId}|${redacted.severity}|${redacted.before}`;
         if (seenShadow.has(key)) continue;
         seenShadow.add(key);
-        findings.push(f);
+        findings.push(redacted);
       }
     };
     for (const inv of inventoriesByConfig.values()) {

@@ -78,6 +78,11 @@ export {
   SECURITY_BEST_PRACTICES_URL,
   EXT_APPS_SPEC_URL,
   GHSA_H9J8_URL,
+  AUTH_SPEC_URL,
+  AUTH_DISCOVERY_SPEC_URL,
+  AUTH_CLIENT_REG_SPEC_URL,
+  AUTH_SECURITY_SPEC_URL,
+  RFC_9728_URL,
   SEP_2106_URL,
   JSON_SCHEMA_2020_12,
   AGENT_PLUGINS_SPEC_URL,
@@ -95,8 +100,36 @@ export {
   getVersion,
 } from './constants';
 
-export { probeServer, ProbeError, targetLabel } from './probe';
-export type { ProbeTarget, ProbeOptions, ProbeResult } from './probe';
+export {
+  probeServer,
+  ProbeError,
+  targetLabel,
+  parseProbeHeaders,
+  parseWwwAuthenticateChallenges,
+  canonicalizeResourceUri,
+  matchCanonicalResourceUri,
+} from './probe';
+export type {
+  ProbeTarget,
+  ProbeOptions,
+  ProbeResult,
+  ParsedProbeHeaders,
+  WwwAuthChallenge,
+} from './probe';
+export {
+  generatePkcePair,
+  generateOAuthState,
+  discoverForLogin,
+  acquireOAuthToken,
+} from './oauth-login';
+export type {
+  OAuthLoginFlow,
+  OAuthLoginOptions,
+  OAuthLoginResult,
+  OAuthLoginDiscoveryResult,
+  DiscoverForLoginOptions,
+  PkcePair,
+} from './oauth-login';
 export { analyzeSchemaDialect } from './schema-dialect';
 export type { DialectIssue } from './schema-dialect';
 export {

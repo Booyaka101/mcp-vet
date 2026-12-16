@@ -65,6 +65,10 @@ export async function runAuditCli(argv: string[]): Promise<number> {
     .option('--cwd <dir>', 'override workspace directory root for project client config discovery')
     .option('--probe', 'opt in to launching/connecting to configured MCP servers for live inspection')
     .option(
+      '--allow-insecure-http',
+      'allow sending auth headers over plain http:// to non-loopback hosts during --probe (emits a warning)',
+    )
+    .option(
       '--pin [file]',
       `write/update SHA-256 tool pins for probed servers (requires --probe; default: ${DEFAULT_PIN_FILE})`,
     )
@@ -103,6 +107,7 @@ export async function runAuditCli(argv: string[]): Promise<number> {
     home?: string;
     cwd?: string;
     probe?: boolean;
+    allowInsecureHttp?: boolean;
     pin?: string | boolean;
     verifyPins?: string | boolean;
     specVersion: string;
@@ -196,6 +201,7 @@ export async function runAuditCli(argv: string[]): Promise<number> {
       homeDir: opts.home,
       cwd: opts.cwd,
       probe: Boolean(opts.probe),
+      allowInsecureHttp: Boolean(opts.allowInsecureHttp),
       pinFile,
       verifyPinsFile,
       specVersion,
@@ -204,6 +210,11 @@ export async function runAuditCli(argv: string[]): Promise<number> {
       ...(enabledList ? { enabled: new Set(enabledList) } : {}),
       ...(disabledList ? { disabled: new Set(disabledList) } : {}),
       onBeforeProbe: announceProbe,
+      onWarning: opts.quiet
+        ? undefined
+        : (msg) => {
+            process.stderr.write(`mcp-vet: ${msg}\n`);
+          },
     });
   } catch (err) {
     if (err instanceof ClientAuditError) fail(err.message);

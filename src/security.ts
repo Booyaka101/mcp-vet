@@ -853,7 +853,7 @@ export function inspectToolMetadata(tool: unknown, opts: ToolMetadataOptions): F
 // ---------------------------------------------------------------------------
 
 const PLACEHOLDER_VALUE_RE =
-  /^(?:\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%|\{\{[^}]+\}\}|<[^>]{1,80}>|\[[^\]]{1,80}\]|(?:your|example|sample|dummy|placeholder|fake|insert|put|replace)[_-][a-z0-9_-]*|changeme|replace[_-]?me|redacted|todo|none|null|undefined|unset|test[_-]?(?:only|placeholder|example)|x{3,}|\*{3,}|\.{3,})$/i;
+  /^(?:\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%|env:[A-Za-z_][A-Za-z0-9_]*|\{\{[^}]+\}\}|<[^>]{1,80}>|\[[^\]]{1,80}\]|(?:your|example|sample|dummy|placeholder|fake|insert|put|replace)[_-][a-z0-9_-]*|changeme|replace[_-]?me|redacted|todo|none|null|undefined|unset|test[_-]?(?:only|placeholder|example)|x{3,}|\*{3,}|\.{3,})$/i;
 
 const SECRET_KEY_RE =
   /(?:^|[_-])(?:token|secret|password|passwd|pwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth(?:orization)?|credential|bearer|pat|jwt|session[_-]?key|client[_-]?secret|signing[_-]?key|webhook[_-]?secret|x-api-key|x-auth-token)(?:$|[_-])/i;
@@ -1076,6 +1076,9 @@ function redactUrlUserinfo(text: string): string {
   return out;
 }
 
+const WWW_AUTH_PARAM_PREFIX_RE =
+  /^(?:realm|scope|error|error_description|error_uri|resource_metadata|algs|charset)=/i;
+
 /**
  * Redact known plaintext secrets, URL `user:pass@` credentials, Authorization
  * scheme payloads, and recognized token signatures from text before it enters
@@ -1097,11 +1100,16 @@ export function redactSecretsInText(text: string, extraSecrets: Iterable<string>
     (full, prefix: string, tok: string) =>
       PLACEHOLDER_VALUE_RE.test(tok) || tok === '[REDACTED]' ? full : `${prefix}[REDACTED]`,
   );
-  // Redact Auth scheme literals when not placeholder-shaped
+  // Redact Auth scheme literals when not placeholder-shaped or WWW-Authenticate auth-params
   out = out.replace(
     /\b(Bearer|Basic|Token|ApiKey)\s+([^\s"'`<>]+)/gi,
     (full, scheme: string, tok: string) =>
-      PLACEHOLDER_VALUE_RE.test(tok) || tok === '[REDACTED]' ? full : `${scheme} [REDACTED]`,
+      PLACEHOLDER_VALUE_RE.test(tok) ||
+      tok === '[REDACTED]' ||
+      tok.toLowerCase() === 'token' ||
+      WWW_AUTH_PARAM_PREFIX_RE.test(tok)
+        ? full
+        : `${scheme} [REDACTED]`,
   );
   // Redact recognized token signatures anywhere else
   out = out.replace(

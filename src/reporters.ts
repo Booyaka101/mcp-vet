@@ -32,6 +32,7 @@ import {
   SPEC_DATE,
   SECURITY_BEST_PRACTICES_URL,
   EXT_APPS_SPEC_URL,
+  AUTH_SPEC_URL,
   MANUAL_REVIEW,
   getVersion,
   PY_SDK_MIGRATION_URL,
@@ -88,6 +89,8 @@ const isSecurityFinding = (f: Finding): boolean =>
   f.patternId in SECURITY_RULES || f.patternId in AUDIT_RULES;
 const isAppFinding = (f: Finding): boolean =>
   f.patternId in APP_RULES || f.patternId.startsWith('app-');
+const isAuthFinding = (f: Finding): boolean =>
+  f.patternId.startsWith('auth-') || f.patternId === 'dcr-still-advertised';
 
 /**
  * "22 spec rules, 0 breaking; 12 Python SDK rules, 2 advisory" — one clause per
@@ -467,10 +470,14 @@ export function reportProbeTerminal(result: ProbeResult, opts: TerminalOptions =
   if (findings.length === 0) {
     console.log(
       c.green(
-        `✔ no runtime violations — ` +
-          (result.specVersion === '2026-07-28'
-            ? 'the server answers stateless 2026-07-28 requests, implements server/discover, uses the new resource error code, and all tool schemas are JSON Schema 2020-12 compatible'
-            : 'all tool schemas are JSON Schema 2020-12 compatible'),
+        result.insufficientScope
+          ? '✔ no auth-discovery violations: OAuth 2.1 step-up scope and authorization server metadata passed 2026-07-28 checks (tool/RPC checks skipped due to HTTP 403 insufficient_scope)'
+          : result.unauthenticated
+            ? '✔ no auth-discovery violations: OAuth 2.1 protected resource and authorization server metadata passed 2026-07-28 checks (tool/RPC checks skipped due to HTTP 401)'
+            : `✔ no runtime violations — ` +
+                (result.specVersion === '2026-07-28'
+                  ? 'the server answers stateless 2026-07-28 requests, implements server/discover, uses the new resource error code, and all tool schemas are JSON Schema 2020-12 compatible'
+                  : 'all tool schemas are JSON Schema 2020-12 compatible'),
       ),
     );
     return;
@@ -495,6 +502,7 @@ export function reportProbeTerminal(result: ProbeResult, opts: TerminalOptions =
   const seeUrls = [SPEC_URL];
   if (findings.some(isSecurityFinding)) seeUrls.push(SECURITY_BEST_PRACTICES_URL);
   if (findings.some(isAppFinding)) seeUrls.push(EXT_APPS_SPEC_URL);
+  if (findings.some(isAuthFinding)) seeUrls.push(AUTH_SPEC_URL);
   console.log(c.gray(`See ${seeUrls.join(' and ')}`));
 }
 
