@@ -37,6 +37,10 @@
     "url": "https://github.com/Booyaka101/mcp-vet/issues"
   },
   "homepage": "https://github.com/Booyaka101/mcp-vet#readme",
+  "funding": {
+    "type": "github",
+    "url": "https://github.com/sponsors/Booyaka101"
+  },
   "publishConfig": {
     "access": "public"
   },
