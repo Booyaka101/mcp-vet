@@ -4,6 +4,21 @@ All notable changes to `mcp-vet` are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.0]
+
+### Added
+
+- Reusable Zeller delta-debugging (`ddmin`) shrinker (`src/ddmin.ts`) exporting `ddmin` and `shrinkJsonPayload` to reduce failing multi-step call sequences and multi-key JSON payloads (including nested arrays and long strings) into 1-minimal reproducers within a configurable evaluation budget.
+- Deterministic stateful negative-space protocol and `readOnlyHint: true` JSON Schema 2020-12 wire fuzzer (`src/fuzz.ts`, `src/probe.ts`, `src/probe-cli.ts`) enabled via `mcp-vet probe --fuzz [--seed <n>] [--fuzz-cases <n>]`:
+  - Exercises `2026-07-28` routing header mismatches (`Mcp-Method`, `Mcp-Name`, `MCP-Protocol-Version`, unexpected `Mcp-Name` on list calls), removed `2026-07-28` methods (`ping`, `logging/setLevel`, `resources/subscribe`, `resources/unsubscribe`, `tasks/list`, `tasks/result`, `2026-07-28` `initialize`), removed `Mcp-Session-Id` response header minting, and multi-step stateful call sequences.
+  - Generates deterministic seeded JSON Schema 2020-12 boundary inputs (`$defs`/`$ref`, `allOf`, `prefixItems`, numeric/string bounds, `enum`/`const`, `required`, `additionalProperties: false`, `dependentRequired`, `uniqueItems`) strictly for tools with `annotations.readOnlyHint === true && annotations.destructiveHint !== true`, never invoking non-readOnly or destructive tools.
+  - Shrinks failing wire sequences and tool argument payloads via `ddmin` into minimal reproducible wire transcripts, and registers four runtime rules (`src/types.ts`, `src/rules.ts`): `fuzz-protocol-accepted` (`ERROR`), `fuzz-server-crash` (`ERROR`), `fuzz-readonly-mutation` (`ERROR`), and `fuzz-schema-boundary` (`WARN`).
+- DSSE v1.0 / in-toto Statement v1 Ed25519 signed tool-contract pinning (`src/pinning.ts`, `src/pin-cli.ts`, `src/cli.ts`, `src/client-audit.ts`, `src/audit-cli.ts`) verified offline using Node 22 built-in `node:crypto` with zero external crypto dependencies:
+  - Implements exact DSSE v1.0 Pre-Authentication Encoding (`dssePae`), SPKI DER SHA-256 key IDs (`computePublicKeyId`), Ed25519 keypair generation (`generateEd25519KeyPair`), in-toto subject digest binding (`buildInTotoStatement`), signing (`signPinLockfile`, `signPinFile`), and offline verification (`verifyDsseEnvelope`, `verifySignedPinFile`) with structured error codes (`INVALID_ENVELOPE`, `INVALID_KEY`, `KEY_MISMATCH`, `SIGNATURE_INVALID`, `SUBJECT_MISMATCH`).
+  - Adds `mcp-vet pin keygen`, `mcp-vet pin sign`, and `mcp-vet pin verify` (supporting offline signature checks, `--compare <pinfile>` schema-drift diffing, and `--probe` live server checks).
+  - Adds opt-in `--sign-key <private.pem>` (for `--pin`) and `--verify-key <public.pem>` (for `--verify-pins`) to `mcp-vet audit --probe`, refusing unsigned lockfiles when `--verify-key` is supplied to prevent signature-downgrade bypasses while keeping plain SHA-256 `.mcp-vet-pins.json` lockfiles 100% backwards-compatible.
+- Exported `ddmin`, `fuzz`, and DSSE `pinning` APIs from `src/index.ts`, added unit and end-to-end mock-server tests in `test/ddmin.test.mjs`, `test/fuzz.test.mjs`, and `test/pinning-dsse.test.mjs`, and documented `--fuzz` and `mcp-vet pin` in `README.md`.
+
 ## [0.19.0]
 
 ### Added
