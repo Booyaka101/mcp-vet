@@ -32,6 +32,7 @@ import { emitConformanceFixtures } from './conformance';
 import { runProbeCli } from './probe-cli';
 import { runPluginCli } from './plugin-cli';
 import { runAuditCli } from './audit-cli';
+import { runPinCli } from './pin-cli';
 
 const CONF_VALUES: Confidence[] = ['high', 'medium', 'low'];
 const FAILON_VALUES: FailOn[] = ['breaking', 'any', 'none'];
@@ -116,6 +117,14 @@ if (process.argv[2] === 'plugin') {
 // correlation, and SHA-256 tool pinning (`--pin` / `--verify-pins`).
 if (process.argv[2] === 'audit') {
   runAuditCli(process.argv.slice(3)).then(
+    (code) => {
+      process.exitCode = code;
+      setTimeout(() => process.exit(code), 2000).unref();
+    },
+    (err) => fail((err as Error).message),
+  );
+} else if (process.argv[2] === 'pin') {
+  runPinCli(process.argv.slice(3)).then(
     (code) => {
       process.exitCode = code;
       setTimeout(() => process.exit(code), 2000).unref();
@@ -210,10 +219,13 @@ function scanMain(): void {
         '                                 add --probe for live tools/list inspection (with env-expanded headers and',
         '                                 --allow-insecure-http), cross-server tool shadowing correlation',
         '                                 (SEC_CROSS_SERVER_SHADOWING), and SHA-256 pinning (--pin / --verify-pins)',
+        '  pin <keygen|sign|verify>       manage DSSE / in-toto Ed25519 signed tool-contract pin envelopes verified',
+        '                                 offline via Node 22 node:crypto (zero external crypto dependencies)',
         '  fixtures [dir]                 write protocol-level conformance fixtures + CHECKLIST.md (default: ./mcp-vet-fixtures)',
         '  probe [options] <url|command>  connect to a RUNNING server and vet its wire behavior (alias: run)',
         '                                 (JSON Schema 2020-12 dialect, tool-metadata security checks SEC_*, -H/--header auth,',
-        '                                 --oauth-login interactive OAuth 2.1 CIMD/PKCE or device grant, and with',
+        '                                 --oauth-login interactive OAuth 2.1 CIMD/PKCE or device grant, --fuzz [--seed N]',
+        '                                 stateful negative-space & readOnlyHint schema-boundary wire fuzzer with ddmin shrinking,',
         '                                 --spec-version 2026-07-28, stateless readiness, server/discover, -32602;',
         '                                 with --spec 2026-07-28, ALSO the twenty-one-check compliance suite: stateless-*,',
         '                                 required-headers, deprecated-sampling/roots/logging, resultType/cacheable',

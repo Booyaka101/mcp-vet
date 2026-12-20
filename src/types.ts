@@ -110,7 +110,12 @@ export type RuntimeRuleId =
   | 'app-unsafe-csp'
   | 'app-invalid-domain'
   | 'app-frame-ancestors'
-  | 'app-frame-nav-escape';
+  | 'app-frame-nav-escape'
+  // stateful negative-space protocol & readOnlyHint schema-boundary wire fuzzer
+  | 'fuzz-protocol-accepted'
+  | 'fuzz-server-crash'
+  | 'fuzz-readonly-mutation'
+  | 'fuzz-schema-boundary';
 
 export const ALL_RUNTIME_RULE_IDS: RuntimeRuleId[] = [
   'json-schema-dialect',
@@ -145,6 +150,10 @@ export const ALL_RUNTIME_RULE_IDS: RuntimeRuleId[] = [
   'app-invalid-domain',
   'app-frame-ancestors',
   'app-frame-nav-escape',
+  'fuzz-protocol-accepted',
+  'fuzz-server-crash',
+  'fuzz-readonly-mutation',
+  'fuzz-schema-boundary',
 ];
 
 /**

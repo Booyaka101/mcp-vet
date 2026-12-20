@@ -615,6 +615,19 @@ specifically: a server that answers a stateless, session-less, handshake-less `t
 
 Probe findings use the same report formats as the scan: `--json` (machine-readable array on stdout) and `--sarif [file]` (SARIF 2.1.0, where `ERROR` maps to `error` and `WARN` to `warning`), plus `-H, --header <Name: value>` (repeatable), `--allow-insecure-http`, `--oauth-login` (with `--oauth-client-id`, `--oauth-client-secret`, `--oauth-flow`, `--oauth-scope`, `--oauth-redirect-port`, `--oauth-timeout`), `--fail-on breaking|any|none` (default `breaking`: exit 1 only on `ERROR`), `--timeout <ms>` (default 8000, also the hang-detection window), `--no-security` (skip `SEC_*` tool-metadata checks), `--no-apps` (skip `app-*` MCP Apps checks), `--quiet`, and `--color`/`--no-color`.
 
+### Stateful wire fuzzer with `ddmin` shrinking (`mcp-vet probe --fuzz`)
+
+Add `--fuzz` (with optional `--seed <n>` and `--fuzz-cases <n>`) to run deterministic negative-space protocol checks and JSON Schema 2020-12 boundary fuzzing against a running server:
+
+```bash
+# Deterministic negative-space protocol & readOnlyHint schema-boundary fuzzing
+npx @booyaka/mcp-vet probe --spec-version 2026-07-28 --fuzz --seed 42 http://localhost:3000/mcp
+```
+
+- **Protocol negative space**: tests mismatched `Mcp-Method`, `Mcp-Name`, and `MCP-Protocol-Version` headers, unexpected `Mcp-Name` headers on list methods, removed `2026-07-28` methods (`ping`, `logging/setLevel`, `resources/subscribe`, `resources/unsubscribe`, `tasks/list`, `tasks/result`, `2026-07-28` `initialize`), removed `Mcp-Session-Id` response header minting, and stateful multi-step call sequences (`fuzz-protocol-accepted`, `fuzz-server-crash`).
+- **`readOnlyHint: true` schema-boundary fuzzing**: strictly invokes only tools with `annotations.readOnlyHint === true` and `destructiveHint !== true`, generating seeded valid and invalid JSON Schema 2020-12 inputs (`$defs`/`$ref`, `allOf`, `prefixItems`, numeric/string bounds, `enum`/`const`, `required`, `additionalProperties: false`, `dependentRequired`, `uniqueItems`). Flags silent acceptance of schema-invalid inputs (`fuzz-schema-boundary`), crashes/HTTP 5xx (`fuzz-server-crash`), and post-call tool inventory mutations (`fuzz-readonly-mutation`).
+- **Delta-debugging (`ddmin`)**: shrinks failing multi-step call sequences and multi-key tool argument payloads (`src/ddmin.ts`) into minimal reproducible wire transcripts.
+
 Try it against the official reference server — the July 2026 `@modelcontextprotocol/server-everything` (beta 2026-07-28 SDK) answers stateless requests and already returns the new `-32602` resource error code, but it does not implement `server/discover` yet and its tool schemas still declare draft-07 — `probe` reports exactly that (1 ERROR, 13 WARN):
 
 ```bash
@@ -896,6 +909,27 @@ See https://modelcontextprotocol.io/specification/2026-07-28/basic/security_best
 ```
 
 `audit` supports `--spec-version <2025-11-25|2026-07-28>`, `--timeout <ms>`, `--allow-insecure-http`, `--only <rules>`, `--disable <rules>`, `--config <path>`, `--no-security`, `--fail-on <breaking|any|none>`, `--json`, `--sarif [file]`, `--color` / `--no-color`, and `--quiet`. It reads `.mcpvetrc.json` (`failOn`, `security`, `only`, `disable`) when present and skips `disabled: true` entries without triggering false pin removal alerts. During `--probe`, static client `headers` configured on HTTP servers are expanded safely (`${env:VAR}`, `${VAR}`, `env:VAR`, `Bearer env:VAR`, plus `${workspaceFolder}` and `${userHome}`) with CR/LF/NUL control-character validation; unset or empty referenced env vars record a per-server failure note without sending literal placeholders or aborting sibling servers. Auth headers configured for non-loopback plain `http://` servers are refused by default unless `--allow-insecure-http` is explicitly passed (emitting warnings on stderr unless `--quiet`), are never forwarded to `.well-known` metadata endpoints, and every expanded secret value is redacted across terminal output, notes, findings, `--json`, `--sarif`, and pin lockfiles.
+
+### DSSE / in-toto Ed25519 signed tool-contract pinning (`mcp-vet pin`)
+
+Upgrade local SHA-256 TOFU lockfiles into tamper-evident DSSE v1.0 / in-toto Statement v1 Ed25519 envelopes verified offline using Node 22 built-in `node:crypto` (zero external crypto dependencies):
+
+```bash
+# 1. Generate an Ed25519 keypair (PKCS8 private PEM + SPKI public PEM)
+npx @booyaka/mcp-vet pin keygen --private-key mcp-vet-pin.key.pem --public-key mcp-vet-pin.pub.pem
+
+# 2. Sign an existing pin lockfile into a DSSE/in-toto envelope (or pass --sign-key to audit --probe --pin)
+npx @booyaka/mcp-vet pin sign .mcp-vet-pins.json --key mcp-vet-pin.key.pem --out .mcp-vet-pins.dsse.json
+
+# 3. Verify offline (catches tampered payloads/signatures, mismatched keys, and subject mismatches)
+npx @booyaka/mcp-vet pin verify .mcp-vet-pins.dsse.json --public-key mcp-vet-pin.pub.pem
+
+# 4. Verify live servers or compare against a local pin snapshot for drifted tool schemas
+npx @booyaka/mcp-vet pin verify .mcp-vet-pins.dsse.json --public-key mcp-vet-pin.pub.pem --probe --client-config ./mcp.json
+npx @booyaka/mcp-vet audit --client-config ./mcp.json --probe --verify-pins .mcp-vet-pins.dsse.json --verify-key mcp-vet-pin.pub.pem
+```
+
+Existing plain SHA-256 `.mcp-vet-pins.json` lockfiles remain 100% backwards-compatible. Passing `--verify-key` rejects unsigned lockfiles to prevent signature-downgrade bypasses.
 
 ## MCP Apps validation (`MCP_APP_*`, added in 0.18.0)
 

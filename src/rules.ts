@@ -681,6 +681,49 @@ export const RUNTIME_RULES: Record<RuntimeRuleId, RuntimeRuleMeta> = {
     ].join('\n'),
     docUrl: GHSA_H9J8_URL,
   },
+
+  // --- stateful negative-space protocol & readOnlyHint schema-boundary wire fuzzer ---
+
+  'fuzz-protocol-accepted': {
+    id: 'fuzz-protocol-accepted',
+    label: 'silently accepted invalid protocol state during wire fuzzing',
+    severity: 'ERROR',
+    explanation:
+      'During negative-space wire fuzzing, the server silently accepted an invalid protocol state (such as a mismatched Mcp-Method/Mcp-Name/MCP-Protocol-Version header, a removed 2026-07-28 method, or minting a removed Mcp-Session-Id response header) instead of rejecting it.',
+    after:
+      'Validate Mcp-Method, Mcp-Name, and MCP-Protocol-Version headers against the JSON-RPC body (-32020 / HTTP 400), reject removed 2026-07-28 methods with -32601, and stop emitting Mcp-Session-Id headers.',
+    docUrl: CHANGELOG_URL,
+  },
+  'fuzz-server-crash': {
+    id: 'fuzz-server-crash',
+    label: 'server crashed, hung, or returned HTTP 5xx during wire fuzzing',
+    severity: 'ERROR',
+    explanation:
+      'A deterministic negative-space wire sequence or JSON Schema 2020-12 boundary input caused the server to exit unexpectedly, drop the connection, hang past the timeout, or return an HTTP 5xx / malformed JSON-RPC response.',
+    after:
+      'Replay the shrunk wire transcript against your server, validate request shapes and tool arguments before executing handlers, and return structured JSON-RPC errors (-32602 / -32601) instead of crashing.',
+    docUrl: SPEC_URL,
+  },
+  'fuzz-readonly-mutation': {
+    id: 'fuzz-readonly-mutation',
+    label: 'readOnlyHint tool call mutated server-observable state',
+    severity: 'ERROR',
+    explanation:
+      'Invoking a tool annotated with annotations.readOnlyHint: true caused the server tool inventory (tools/list) to change or fail on subsequent requests, violating its read-only contract.',
+    after:
+      'Ensure tools marked annotations.readOnlyHint: true are side-effect free, or set readOnlyHint: false when the tool mutates server state or tool registrations.',
+    docUrl: SPEC_URL,
+  },
+  'fuzz-schema-boundary': {
+    id: 'fuzz-schema-boundary',
+    label: 'readOnlyHint tool silently accepted JSON Schema 2020-12 invalid input',
+    severity: 'WARN',
+    explanation:
+      'A tool annotated with readOnlyHint: true silently accepted an argument object that violates its declared JSON Schema 2020-12 constraints (required fields, bounds, types, enum/const, additionalProperties: false, or prefixItems) without returning a JSON-RPC error or isError: true.',
+    after:
+      'Validate tool call arguments against the tool inputSchema (JSON Schema 2020-12) before execution and reject invalid inputs with JSON-RPC error -32602 or result.isError: true.',
+    docUrl: SEP_2106_URL,
+  },
 };
 
 export interface PluginRuleMeta {

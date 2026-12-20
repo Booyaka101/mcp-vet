@@ -37,6 +37,12 @@ import {
 } from './security';
 import { inspectProbeApps } from './apps';
 import { isLoopbackHost } from './config-utils';
+import {
+  DEFAULT_FUZZ_CASES,
+  DEFAULT_FUZZ_SEED,
+  FuzzReport,
+  runWireFuzzer,
+} from './fuzz';
 
 /** Operational failure — the server could not be probed at all. */
 export class ProbeError extends Error {}
@@ -75,6 +81,12 @@ export interface ProbeOptions {
   extraSecrets?: Iterable<string>;
   /** Optional warning callback (used by CLI to emit insecure-HTTP warnings to stderr). */
   onWarning?: (message: string) => void;
+  /** Run the stateful negative-space protocol & readOnlyHint schema-boundary wire fuzzer. */
+  fuzz?: boolean;
+  /** Deterministic PRNG seed for `--fuzz` (default 1337). */
+  seed?: number;
+  /** Maximum number of generated wire fuzz cases when `--fuzz` is set (default 24). */
+  fuzzCases?: number;
 }
 
 export interface ProbeResult {
@@ -99,6 +111,8 @@ export interface ProbeResult {
   unauthenticated?: boolean;
   /** true when HTTP 403 insufficient_scope caused tool/RPC checks to be skipped */
   insufficientScope?: boolean;
+  /** Deterministic wire-fuzzer report when `fuzz: true` was enabled. */
+  fuzz?: FuzzReport;
   notes: string[];
 }
 
@@ -107,6 +121,7 @@ interface JsonRpcResponse {
   error?: { code?: number; message?: string };
   httpStatus?: number;
   wwwAuthenticate?: string[];
+  responseSessionId?: string;
 }
 
 interface Connection {
@@ -114,7 +129,7 @@ interface Connection {
     method: string,
     params: unknown,
     timeoutMs: number,
-    extraHeaders?: Record<string, string>,
+    extraHeaders?: Record<string, string | null>,
   ): Promise<JsonRpcResponse>;
   notify(method: string, params: unknown): Promise<void>;
   close(): void;
@@ -352,7 +367,7 @@ function openHttp(
     payload: Record<string, unknown>,
     method: string,
     timeoutMs: number,
-    extraHeaders?: Record<string, string>,
+    extraHeaders?: Record<string, string | null>,
   ): Promise<Response> => {
     const headers: Record<string, string> = {};
     if (baseHeaders) for (const [k, v] of Object.entries(baseHeaders)) headers[k.toLowerCase()] = v;
@@ -367,7 +382,12 @@ function openHttp(
       const mcpName = mcpNameForRequest(method, payload.params);
       if (mcpName !== undefined) headers['mcp-name'] = mcpName;
     }
-    if (extraHeaders) for (const [k, v] of Object.entries(extraHeaders)) headers[k.toLowerCase()] = v;
+    if (extraHeaders) {
+      for (const [k, v] of Object.entries(extraHeaders)) {
+        if (v === null) delete headers[k.toLowerCase()];
+        else headers[k.toLowerCase()] = v;
+      }
+    }
     let res: Response;
     try {
       res = await fetch(url, {
@@ -421,12 +441,16 @@ function openHttp(
         }
       }
       const wwwAuthRaw = res.headers.get('www-authenticate');
-      const httpMeta = !res.ok
-        ? {
-            httpStatus: res.status,
-            ...(wwwAuthRaw ? { wwwAuthenticate: [wwwAuthRaw] } : {}),
-          }
-        : {};
+      const respSid = res.headers.get('mcp-session-id');
+      const httpMeta = {
+        ...(!res.ok
+          ? {
+              httpStatus: res.status,
+              ...(wwwAuthRaw ? { wwwAuthenticate: [wwwAuthRaw] } : {}),
+            }
+          : {}),
+        ...(respSid ? { responseSessionId: respSid } : {}),
+      };
       const isRpcMsg =
         msg && typeof msg === 'object' && ('result' in msg || isPlainObject(msg.error));
       if (isRpcMsg) return { ...msg, ...httpMeta };
@@ -2166,6 +2190,21 @@ function redactProbeResult(result: ProbeResult, secrets: Set<string>): ProbeResu
     ...result,
     target: clean(result.target),
     notes: result.notes.map(clean),
+    ...(result.fuzz
+      ? {
+          fuzz: {
+            ...result.fuzz,
+            failures: result.fuzz.failures.map((f) => ({
+              ...f,
+              summary: clean(f.summary),
+              transcript: f.transcript.map((t) => ({
+                ...t,
+                ...(t.detail ? { detail: clean(t.detail) } : {}),
+              })),
+            })),
+          },
+        }
+      : {}),
     findings: result.findings.map((f) => ({
       ...f,
       file: clean(f.file),
@@ -2400,6 +2439,25 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
     notes.push(...extra.notes);
   }
 
+  let fuzzReport: FuzzReport | undefined;
+  if (opts.fuzz) {
+    const fuzzRes = await runWireFuzzer({
+      targetLabel: label,
+      transport: target.kind,
+      specVersion: opts.specVersion,
+      timeoutMs: opts.timeoutMs,
+      seed: opts.seed ?? DEFAULT_FUZZ_SEED,
+      maxCases: opts.fuzzCases ?? DEFAULT_FUZZ_CASES,
+      tools: tools!,
+      statelessMeta: statelessMeta(),
+      clientInfo: clientInfo(),
+      openConnection: (sv) => openConnection(target, sv),
+    });
+    fuzzReport = fuzzRes.report;
+    findings.push(...fuzzRes.findings);
+    notes.push(...fuzzRes.notes);
+  }
+
   return redactProbeResult(
     {
       target: label,
@@ -2412,6 +2470,7 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
       handshakeOk,
       discoverOk,
       errorCodeOk,
+      ...(fuzzReport ? { fuzz: fuzzReport } : {}),
       notes,
     },
     secretSet,

@@ -3,6 +3,8 @@
  * auditing, opt-in live probing (`--probe`), cross-server tool shadowing
  * correlation, and deterministic SHA-256 tool pinning (`--pin` / `--verify-pins`).
  */
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { Command } from 'commander';
 import {
   ALL_AUDIT_RULE_IDS,
@@ -73,8 +75,16 @@ export async function runAuditCli(argv: string[]): Promise<number> {
       `write/update SHA-256 tool pins for probed servers (requires --probe; default: ${DEFAULT_PIN_FILE})`,
     )
     .option(
+      '--sign-key <path>',
+      'optional Ed25519 private key PEM to also write a DSSE/in-toto signed envelope alongside --pin',
+    )
+    .option(
       '--verify-pins [file]',
-      `verify live tools against a SHA-256 pin lockfile and flag drift (requires --probe; default: ${DEFAULT_PIN_FILE})`,
+      `verify live tools against a SHA-256 pin lockfile or DSSE envelope and flag drift (requires --probe; default: ${DEFAULT_PIN_FILE})`,
+    )
+    .option(
+      '--verify-key <path>',
+      'Ed25519 public key PEM to require offline DSSE signature verification on --verify-pins',
     )
     .option(
       '--spec-version <version>',
@@ -109,7 +119,9 @@ export async function runAuditCli(argv: string[]): Promise<number> {
     probe?: boolean;
     allowInsecureHttp?: boolean;
     pin?: string | boolean;
+    signKey?: string;
     verifyPins?: string | boolean;
+    verifyKey?: string;
     specVersion: string;
     timeout: string;
     only?: string;
@@ -176,6 +188,25 @@ export async function runAuditCli(argv: string[]): Promise<number> {
         ? opts.verifyPins
         : undefined;
 
+  let signKeyPem: string | undefined;
+  if (opts.signKey) {
+    if (!pinFile) fail('--sign-key requires --pin');
+    try {
+      signKeyPem = fs.readFileSync(path.resolve(opts.signKey), 'utf8');
+    } catch (err) {
+      fail(`cannot read --sign-key ${opts.signKey}: ${(err as Error).message}`);
+    }
+  }
+  let verifyKeyPem: string | undefined;
+  if (opts.verifyKey) {
+    if (!verifyPinsFile) fail('--verify-key requires --verify-pins');
+    try {
+      verifyKeyPem = fs.readFileSync(path.resolve(opts.verifyKey), 'utf8');
+    } catch (err) {
+      fail(`cannot read --verify-key ${opts.verifyKey}: ${(err as Error).message}`);
+    }
+  }
+
   const quiet = Boolean(opts.quiet || opts.json);
   const announceProbe = (servers: ConfiguredServer[]) => {
     const stream = opts.json ? console.error : console.log;
@@ -203,7 +234,9 @@ export async function runAuditCli(argv: string[]): Promise<number> {
       probe: Boolean(opts.probe),
       allowInsecureHttp: Boolean(opts.allowInsecureHttp),
       pinFile,
+      signKeyPem,
       verifyPinsFile,
+      verifyKeyPem,
       specVersion,
       timeoutMs,
       security,

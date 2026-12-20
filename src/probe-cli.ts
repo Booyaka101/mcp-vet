@@ -11,6 +11,7 @@
 import { Command } from 'commander';
 import { SPEC_VERSIONS, SpecVersion } from './types';
 import { expandDollarEnvTokens, parseProbeHeaders, probeServer, ProbeError, ProbeTarget } from './probe';
+import { DEFAULT_FUZZ_CASES, DEFAULT_FUZZ_SEED } from './fuzz';
 import { acquireOAuthToken, discoverForLogin, OAuthLoginFlow } from './oauth-login';
 import { redactSecretsInText } from './security';
 import { reportProbeTerminal, emitSubcommandOutput } from './reporters';
@@ -108,6 +109,20 @@ export async function runProbeCli(argv: string[]): Promise<number> {
       `shorthand for --spec-version that ALSO runs the extra twenty-one-check compliance suite (stateless-no-session, stateless-no-init, required-headers, OAuth 2.1 / RFC 9728 / PKCE / CIMD / 403 insufficient_scope checks, deprecated-sampling/roots/logging): ${SPEC_VERSIONS.join(' | ')}`,
     )
     .option('--timeout <ms>', 'per-request timeout in milliseconds', '8000')
+    .option(
+      '--fuzz',
+      'run deterministic negative-space protocol & readOnlyHint JSON Schema 2020-12 wire fuzzer with ddmin shrinking',
+    )
+    .option(
+      '--seed <n>',
+      `deterministic PRNG seed for --fuzz (default: ${DEFAULT_FUZZ_SEED})`,
+      String(DEFAULT_FUZZ_SEED),
+    )
+    .option(
+      '--fuzz-cases <n>',
+      `maximum wire fuzz cases to execute with --fuzz (default: ${DEFAULT_FUZZ_CASES})`,
+      String(DEFAULT_FUZZ_CASES),
+    )
     .option('--no-security', 'disable tool metadata security checks (SEC_HIDDEN_UNICODE, SEC_TOOL_POISONING, SEC_SENSITIVE_PATH_EXFIL)')
     .option('--no-apps', 'disable MCP Apps (@modelcontextprotocol/ext-apps) validation checks')
     .option('--fail-on <level>', `exit non-zero on: ${FAILON_VALUES.join(' | ')}`, 'breaking')
@@ -141,6 +156,9 @@ export async function runProbeCli(argv: string[]): Promise<number> {
     specVersion: string;
     spec?: string;
     timeout: string;
+    fuzz?: boolean;
+    seed: string;
+    fuzzCases: string;
     security: boolean;
     apps: boolean;
     failOn: string;
@@ -163,6 +181,14 @@ export async function runProbeCli(argv: string[]): Promise<number> {
   const timeoutMs = Number(opts.timeout);
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     fail(`invalid --timeout "${opts.timeout}" (need a positive number of milliseconds).`);
+  }
+  const fuzzSeed = Number(opts.seed);
+  if (!Number.isInteger(fuzzSeed) || fuzzSeed < 0 || fuzzSeed > 0xffffffff) {
+    fail(`invalid --seed "${opts.seed}" (need an integer between 0 and 4294967295).`);
+  }
+  const fuzzCases = Number(opts.fuzzCases);
+  if (!Number.isInteger(fuzzCases) || fuzzCases <= 0 || fuzzCases > 500) {
+    fail(`invalid --fuzz-cases "${opts.fuzzCases}" (need an integer between 1 and 500).`);
   }
   if (!FAILON_VALUES.includes(opts.failOn as FailOn)) {
     fail(`invalid --fail-on "${opts.failOn}". Valid: ${FAILON_VALUES.join(', ')}`);
@@ -319,6 +345,9 @@ export async function runProbeCli(argv: string[]): Promise<number> {
       specChecks,
       security: opts.security,
       apps: opts.apps,
+      fuzz: Boolean(opts.fuzz),
+      seed: fuzzSeed,
+      fuzzCases,
       allowInsecureHttp: Boolean(opts.allowInsecureHttp),
       extraSecrets,
       onWarning: (msg) => console.error(`mcp-vet: ${redactSecretsInText(msg, extraSecrets)}`),
