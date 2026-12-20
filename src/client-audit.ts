@@ -27,8 +27,9 @@ import {
 import {
   LiveServerTools,
   PinFileError,
-  loadPinFile,
+  loadVerifiedPinLockfile,
   savePinFile,
+  signPinFile,
   verifyToolPins,
 } from './pinning';
 
@@ -49,8 +50,12 @@ export interface ClientAuditOptions {
   allowInsecureHttp?: boolean;
   /** Write or update SHA-256 tool pins in this lockfile (requires `probe: true`). */
   pinFile?: string;
-  /** Verify live tool hashes against this pin lockfile (requires `probe: true`). */
+  /** Optional Ed25519 private key PEM to also emit a DSSE-signed pin envelope alongside `pinFile`. */
+  signKeyPem?: string;
+  /** Verify live tool hashes against this pin lockfile or DSSE envelope (requires `probe: true`). */
   verifyPinsFile?: string;
+  /** Optional Ed25519 public key PEM requiring DSSE signature verification on `verifyPinsFile`. */
+  verifyKeyPem?: string;
   /** Spec version passed to `probeServer` when `probe: true` (default `'2025-11-25'`). */
   specVersion?: SpecVersion;
   /** Per-request timeout in ms when `probe: true` (default `8000`). */
@@ -677,10 +682,10 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
       '--pin and --verify-pins require --probe to inspect live server tool definitions (refusing to spawn stdio servers without explicit --probe)',
     );
   }
-  // Fail fast before launching any configured servers if the lockfile is missing or invalid.
+  // Fail fast before launching any configured servers if the lockfile/envelope is missing or invalid.
   if (opts.verifyPinsFile) {
     try {
-      loadPinFile(opts.verifyPinsFile);
+      loadVerifiedPinLockfile(opts.verifyPinsFile, opts.verifyKeyPem);
     } catch (err) {
       if (err instanceof PinFileError) throw new ClientAuditError(err.message);
       throw err;
@@ -1231,6 +1236,12 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
       notes.push(
         `wrote pin lockfile ${saved.path} (${saved.updatedServers} server(s), ${saved.pinnedTools} tool(s))`,
       );
+      if (opts.signKeyPem) {
+        const signed = signPinFile(saved.path, opts.signKeyPem);
+        notes.push(
+          `wrote DSSE/in-toto Ed25519 envelope ${signed.path} (keyId: ${signed.keyId})`,
+        );
+      }
     } catch (err) {
       if (err instanceof PinFileError) throw new ClientAuditError(err.message);
       throw err;
@@ -1242,15 +1253,21 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
       notes.push('pin verification skipped (disabled by security/rule configuration)');
     } else {
       try {
-        const verified = verifyToolPins(opts.verifyPinsFile, liveToolsList, auditedConfigAbsPaths);
+        const verified = verifyToolPins(
+          opts.verifyPinsFile,
+          liveToolsList,
+          auditedConfigAbsPaths,
+          opts.verifyKeyPem ? { publicKeyPem: opts.verifyKeyPem } : undefined,
+        );
         findings.push(...verified.findings);
         pinVerified = {
           path: path.resolve(opts.verifyPinsFile),
           verifiedServers: verified.verifiedServers,
           driftedServers: verified.driftedServers,
         };
+        const sigNote = verified.signedKeyId ? ` [DSSE Ed25519 verified: ${verified.signedKeyId}]` : '';
         notes.push(
-          `verified tool pins against ${pinVerified.path} (${verified.verifiedServers} server(s) checked, ${verified.driftedServers} drifted)`,
+          `verified tool pins against ${pinVerified.path}${sigNote} (${verified.verifiedServers} server(s) checked, ${verified.driftedServers} drifted)`,
         );
       } catch (err) {
         if (err instanceof PinFileError) throw new ClientAuditError(err.message);

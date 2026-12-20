@@ -168,13 +168,28 @@ export type {
 
 export {
   DEFAULT_PIN_FILE,
+  DEFAULT_SIGNED_PIN_FILE,
+  DSSE_IN_TOTO_PAYLOAD_TYPE,
+  IN_TOTO_STATEMENT_TYPE,
+  MCP_TOOL_CONTRACT_PREDICATE_TYPE,
   PIN_MUTABLE_FIELDS,
   canonicalJson,
   extractCanonicalTool,
   hashToolDefinition,
+  isDsseEnvelope,
   loadPinFile,
+  loadVerifiedPinLockfile,
   savePinFile,
   verifyToolPins,
+  generateEd25519KeyPair,
+  computePublicKeyId,
+  dssePae,
+  buildInTotoStatement,
+  signPinLockfile,
+  signPinFile,
+  verifyDsseEnvelope,
+  verifySignedPinFile,
+  diffPinLockfiles,
   PinFileError,
 } from './pinning';
 export type {
@@ -185,7 +200,42 @@ export type {
   PinLockfile,
   ToolHashSummary,
   LiveServerTools,
+  DsseSignature,
+  DsseEnvelope,
+  InTotoSubject,
+  InTotoToolContractStatement,
+  Ed25519KeyPair,
+  DsseVerifyErrorCode,
+  DsseVerificationResult,
+  PinLockfileDiffItem,
+  VerifyToolPinsOptions,
 } from './pinning';
+
+export { ddmin, shrinkJsonPayload } from './ddmin';
+export type { DdminOptions, DdminResult, ShrinkPayloadResult } from './ddmin';
+
+export {
+  DEFAULT_FUZZ_SEED,
+  DEFAULT_FUZZ_CASES,
+  createSeededRng,
+  generateSchemaBoundaryInputs,
+  isReadOnlyTool,
+  formatWireTranscript,
+  runWireFuzzer,
+} from './fuzz';
+export type {
+  SeededRng,
+  SchemaBoundaryCase,
+  FuzzRpcResponse,
+  FuzzConnection,
+  FuzzStepExpectation,
+  FuzzWireStep,
+  FuzzTranscriptEntry,
+  FuzzRuleId,
+  FuzzFailure,
+  FuzzReport,
+  WireFuzzerInput,
+} from './fuzz';
 
 export { remoteUrlIssue, isLoopbackHost } from './config-utils';
 export {
