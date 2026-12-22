@@ -1,0 +1,52 @@
+{
+  "title": "mcp-vet",
+  "repo_slug": "mcp-vet",
+  "category": "CI / SECURITY",
+  "meta_right": "v0.20.0 · TS / PY · MIT",
+  "tagline": "AST scanner, live probe, and pin auditor for MCP 2026-07-28 readiness, SDK v2 ports, and security.",
+  "schematic": "lint",
+  "status": "ok",
+  "metrics": [
+    ["PROTOCOL RULES", "22 (13 breaking)"],
+    ["SDK V1->V2 RULES", "12 Py · 17 TS"],
+    ["CORPUS PRECISION", "256/258 (0.8% FP)"],
+    ["SECURITY & APPS", "7 SEC · 6 App · DSSE"]
+  ],
+  "buttons": [
+    {"label": "QUICK START", "primary": true},
+    {"label": "NPM PACKAGE"},
+    {"label": "BENCHMARK"}
+  ],
+  "pipeline": [
+    {"title": "Discover", "lines": ["TS/JS, Python, SKILL", "plugin.json, mcp.json"]},
+    {"title": "Parse AST", "lines": ["ts-morph + Python ast", "HTML & config JSONC"]},
+    {"title": "Rule Engine", "accent": true, "lines": ["22 spec, 29 SDK v1->2", "SEC, MCP Apps, Plugin"]},
+    {"title": "Probe & Fuzz", "lines": ["stateless + OAuth 2.1", "ddmin + Ed25519 pins"]},
+    {"title": "Report / Fix", "lines": ["SARIF, JSON, GHA", "--fix & exit 0/1/2"]}
+  ],
+  "telemetry_chart": {
+    "subtitle": "BENCHMARK.MD / PINNED CORPUS",
+    "rows": [
+      {"label": "Protocol TP rate (447 files)", "pct": 0.992, "value": "256/258 (0.8% FP)", "tone": "forest"},
+      {"label": "TS SDK v2 clean (144 files)", "pct": 1.0, "value": "0 false positives", "tone": "forest"},
+      {"label": "TS SDK v2 recall (codemod)", "pct": 1.0, "value": "59/59 mappings", "tone": "accent"},
+      {"label": "Static corpus scope", "pct": 0.88, "value": "447 files / ~44k LOC", "tone": "neutral"}
+    ]
+  },
+  "demo": {
+    "title": "mcp-vet · bash",
+    "lines": [
+      {"kind": "cmd", "text": "npx @booyaka/mcp-vet ."},
+      {"kind": "accent", "text": "legacy-routing.ts:36:29  BREAKING   MCP_SESSION_ID [high]"},
+      {"kind": "dim", "text": "    const sid = req.headers['mcp-session-id'] as string | undefined;"},
+      {"kind": "out", "text": "sse-polling.ts:34:29     DEPRECATED LOGGING_CAP    [high]"},
+      {"kind": "dim", "text": "    capabilities: { logging: {} }"},
+      {"kind": "accent", "text": "6 finding(s): 5 BREAKING, 1 DEPRECATED  (exit 1)"},
+      {"kind": "ok", "text": "fixable: -32002 / -32001 / -32003 / -32004 via --fix"}
+    ]
+  },
+  "telemetry": {
+    "github_release": true,
+    "npm": "@booyaka/mcp-vet"
+  }
+}
