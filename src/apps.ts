@@ -31,7 +31,48 @@ const APP_TO_RUNTIME: Record<AppRuleId, RuntimeRuleId> = {
   MCP_APP_INVALID_DOMAIN: 'app-invalid-domain',
   MCP_APP_FRAME_ANCESTORS: 'app-frame-ancestors',
   MCP_APP_FRAME_NAV_ESCAPE: 'app-frame-nav-escape',
+  MCP_APP_TOOL_RESOURCE_META: 'app-tool-resource-meta',
+  MCP_APP_INVALID_DISPLAY_MODE: 'app-invalid-display-mode',
+  MCP_APP_DEPRECATED_CAP_DISPLAY_MODES: 'app-deprecated-cap-display-modes',
+  MCP_APP_INVALID_PERMISSIONS: 'app-invalid-permissions',
+  MCP_APP_INVALID_VISIBILITY: 'app-invalid-visibility',
+  MCP_APP_DEPRECATED_FLAT_URI: 'app-deprecated-flat-uri',
+  MCP_APP_INVALID_ENTRYPOINT: 'app-invalid-entrypoint',
 };
+
+const WARN_APP_RULES = new Set<AppRuleId>([
+  'MCP_APP_FRAME_NAV_ESCAPE',
+  'MCP_APP_DEPRECATED_CAP_DISPLAY_MODES',
+  'MCP_APP_DEPRECATED_FLAT_URI',
+]);
+
+export const RESOURCE_ONLY_UI_KEYS = [
+  'csp',
+  'permissions',
+  'domain',
+  'prefersBorder',
+  'availableDisplayModes',
+  'preferredDisplayMode',
+] as const;
+
+const RESOURCE_ONLY_UI_KEY_CANONICAL: Record<string, (typeof RESOURCE_ONLY_UI_KEYS)[number]> = {
+  csp: 'csp',
+  permissions: 'permissions',
+  domain: 'domain',
+  prefersBorder: 'prefersBorder',
+  prefers_border: 'prefersBorder',
+  availableDisplayModes: 'availableDisplayModes',
+  available_display_modes: 'availableDisplayModes',
+  preferredDisplayMode: 'preferredDisplayMode',
+  preferred_display_mode: 'preferredDisplayMode',
+};
+
+const VALID_DISPLAY_MODES = new Set(['inline', 'fullscreen', 'pip']);
+const VALID_PERMISSION_KEYS = new Set(['camera', 'microphone', 'geolocation', 'clipboardWrite']);
+const VALID_TOOL_VISIBILITY = new Set(['model', 'app']);
+const BUILTIN_ENTRYPOINT_TYPES = new Set(['global', 'thread']);
+const REVERSE_DOMAIN_ENTRYPOINT_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\/[a-z0-9][a-z0-9._-]*$/i;
 
 const CSP_ARRAY_FIELDS = new Set([
   'connectDomains',
@@ -101,7 +142,7 @@ interface BuildFindingOptions {
 }
 
 function buildAppFinding(ruleId: AppRuleId, opts: BuildFindingOptions): Finding {
-  const tier = opts.tier ?? (ruleId === 'MCP_APP_FRAME_NAV_ESCAPE' ? 'warn' : 'error');
+  const tier = opts.tier ?? (WARN_APP_RULES.has(ruleId) ? 'warn' : 'error');
   const meta =
     opts.mode === 'probe' ? RUNTIME_RULES[APP_TO_RUNTIME[ruleId]] : APP_RULES[ruleId];
   return {
@@ -245,6 +286,168 @@ export function validateAppDomain(domain: unknown): string | null {
     }
   }
   return null;
+}
+
+/**
+ * Return any resource-only `_meta.ui` keys (camelCase or snake_case) mistakenly
+ * declared on a tool definition, where MCP App hosts silently ignore them.
+ */
+export function validateToolResourceMetaPlacement(uiMeta: unknown): string[] {
+  if (!isPlainObject(uiMeta)) return [];
+  const found: string[] = [];
+  for (const [key, val] of Object.entries(uiMeta)) {
+    if (val === undefined) continue;
+    const canonical = RESOURCE_ONLY_UI_KEY_CANONICAL[key];
+    if (canonical && !found.includes(canonical)) found.push(canonical);
+  }
+  return found;
+}
+
+export interface DisplayModesInput {
+  hasAvailable?: boolean;
+  availableDisplayModes?: unknown;
+  hasPreferred?: boolean;
+  preferredDisplayMode?: unknown;
+}
+
+/**
+ * Validate `_meta.ui.availableDisplayModes` and `_meta.ui.preferredDisplayMode`
+ * against `McpUiDisplayMode` (`"inline" | "fullscreen" | "pip"`).
+ */
+export function validateDisplayModes(input: DisplayModesInput): string[] {
+  const issues: string[] = [];
+  const checkAvail = input.hasAvailable ?? ('availableDisplayModes' in input && input.availableDisplayModes !== undefined);
+  const checkPref = input.hasPreferred ?? ('preferredDisplayMode' in input && input.preferredDisplayMode !== undefined);
+  let validModes: Set<string> | null = null;
+
+  if (checkAvail) {
+    const avail = input.availableDisplayModes;
+    if (!Array.isArray(avail)) {
+      issues.push(`availableDisplayModes must be a non-empty array of "inline" | "fullscreen" | "pip" (got ${typeof avail})`);
+    } else if (avail.length === 0) {
+      issues.push('availableDisplayModes must not be empty');
+    } else {
+      validModes = new Set<string>();
+      for (const item of avail) {
+        if (typeof item !== 'string' || !VALID_DISPLAY_MODES.has(item)) {
+          issues.push(
+            `unknown display mode ${JSON.stringify(item)} in availableDisplayModes (expected "inline", "fullscreen", or "pip")`,
+          );
+        } else {
+          validModes.add(item);
+        }
+      }
+    }
+  }
+
+  if (checkPref) {
+    const pref = input.preferredDisplayMode;
+    if (typeof pref !== 'string' || !VALID_DISPLAY_MODES.has(pref)) {
+      issues.push(
+        `preferredDisplayMode ${JSON.stringify(pref)} must be one of "inline", "fullscreen", or "pip"`,
+      );
+    } else if (validModes && validModes.size > 0 && !validModes.has(pref)) {
+      issues.push(
+        `preferredDisplayMode "${pref}" is not listed in sibling availableDisplayModes [${[...validModes].join(', ')}]`,
+      );
+    }
+  }
+
+  return issues;
+}
+
+/**
+ * Validate `_meta.ui.permissions` against `McpUiResourcePermissions`
+ * (`camera`, `microphone`, `geolocation`, `clipboardWrite` as plain `{}` objects).
+ */
+export function validateAppPermissions(permissions: unknown): string[] {
+  if (!isPlainObject(permissions)) {
+    const kind = Array.isArray(permissions) ? 'array' : permissions === null ? 'null' : typeof permissions;
+    return [`_meta.ui.permissions must be a plain object mapping permission keys to {} (got ${kind})`];
+  }
+  const issues: string[] = [];
+  for (const [key, val] of Object.entries(permissions)) {
+    if (val === undefined) continue;
+    if (key === 'clipboard-write') {
+      issues.push('permission key "clipboard-write" must use camelCase "clipboardWrite"');
+    } else if (!VALID_PERMISSION_KEYS.has(key)) {
+      issues.push(
+        `unknown permission key "${key}" (expected camera, microphone, geolocation, or clipboardWrite)`,
+      );
+    } else if (!isPlainObject(val)) {
+      const valKind = Array.isArray(val) ? 'array' : val === null ? 'null' : typeof val;
+      issues.push(`permission "${key}" must be a plain object {} (got ${valKind}: ${JSON.stringify(val)})`);
+    }
+  }
+  return issues;
+}
+
+/**
+ * Validate tool `_meta.ui.visibility` against `McpUiToolVisibility` (`"model" | "app"`).
+ */
+export function validateToolVisibility(visibility: unknown): string[] {
+  if (!Array.isArray(visibility)) {
+    const kind = visibility === null ? 'null' : typeof visibility;
+    return [`_meta.ui.visibility must be a non-empty array of "model" | "app" (got ${kind})`];
+  }
+  if (visibility.length === 0) {
+    return ['_meta.ui.visibility must not be empty'];
+  }
+  const issues: string[] = [];
+  for (const item of visibility) {
+    if (typeof item !== 'string' || !VALID_TOOL_VISIBILITY.has(item)) {
+      issues.push(`unknown visibility scope ${JSON.stringify(item)} (expected "model" or "app")`);
+    }
+  }
+  return issues;
+}
+
+export interface EntrypointValidationOptions {
+  /** Set to false when the tool omits or provides a non-`ui://` resourceUri. */
+  hasValidResourceUri?: boolean;
+}
+
+/**
+ * Validate ext-apps v2.2.0 tool `_meta.ui.entrypoints` against `McpUiEntrypoint[]`:
+ * each entry must be a plain object `{ type: string, ... }` where `type` is
+ * `"global"`, `"thread"`, or a reverse-domain custom type (e.g. `com.example/custom`).
+ */
+export function validateToolEntrypoints(
+  entrypoints: unknown,
+  opts?: EntrypointValidationOptions,
+): string[] {
+  const issues: string[] = [];
+  if (opts?.hasValidResourceUri === false) {
+    issues.push('tool declares _meta.ui.entrypoints without a valid ui:// resourceUri');
+  }
+  if (!Array.isArray(entrypoints)) {
+    const kind = entrypoints === null ? 'null' : typeof entrypoints;
+    issues.push(`_meta.ui.entrypoints must be a non-empty array of McpUiEntrypoint objects (got ${kind})`);
+    return issues;
+  }
+  if (entrypoints.length === 0) {
+    issues.push('_meta.ui.entrypoints must not be empty');
+    return issues;
+  }
+  for (let i = 0; i < entrypoints.length; i++) {
+    const entry = entrypoints[i];
+    if (!isPlainObject(entry)) {
+      const kind = Array.isArray(entry) ? 'array' : entry === null ? 'null' : typeof entry;
+      issues.push(`entrypoints[${i}] must be a plain object { type: string } (got ${kind})`);
+      continue;
+    }
+    const typeVal = entry.type;
+    if (typeof typeVal !== 'string' || !typeVal.trim() || typeVal !== typeVal.trim()) {
+      issues.push(`entrypoints[${i}].type must be a non-empty string`);
+      continue;
+    }
+    if (!BUILTIN_ENTRYPOINT_TYPES.has(typeVal) && !REVERSE_DOMAIN_ENTRYPOINT_RE.test(typeVal)) {
+      issues.push(
+        `entrypoints[${i}].type "${typeVal}" must be "global", "thread", or a reverse-domain identifier (e.g. "com.example/custom")`,
+      );
+    }
+  }
+  return issues;
 }
 
 // ---------------------------------------------------------------------------
@@ -514,6 +717,77 @@ function findScriptNavEscapes(code: string): { offset: number; length: number; s
   return matches.sort((a, b) => a.offset - b.offset);
 }
 
+function findScriptDeprecatedCapDisplayModes(
+  code: string,
+): { offset: number; length: number; sink: string }[] {
+  const matches: { offset: number; length: number; sink: string }[] = [];
+  const seenOffsets = new Set<number>();
+  const add = (offset: number, length: number, sink: string) => {
+    if (seenOffsets.has(offset)) return;
+    seenOffsets.add(offset);
+    matches.push({ offset, length, sink });
+  };
+
+  // Property read/write: appCapabilities.availableDisplayModes
+  const propRe = /\bappCapabilities\s*\.\s*availableDisplayModes\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = propRe.exec(code)) !== null) {
+    add(m.index, m[0].length, 'appCapabilities.availableDisplayModes');
+  }
+
+  // Object literal: appCapabilities: { ... availableDisplayModes ... }
+  const objRe = /\bappCapabilities\s*:\s*\{/g;
+  while ((m = objRe.exec(code)) !== null) {
+    const braceStart = m.index + m[0].length - 1;
+    let depth = 0;
+    let quote: "'" | '"' | '`' | null = null;
+    let braceEnd = -1;
+    for (let i = braceStart; i < code.length; i++) {
+      const ch = code[i];
+      if (quote) {
+        if (ch === '\\') {
+          i++;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') quote = ch;
+      else if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) {
+          braceEnd = i;
+          break;
+        }
+      }
+    }
+    if (braceEnd !== -1) {
+      const body = code.slice(braceStart, braceEnd + 1);
+      const keyMatch = /(?:\bavailableDisplayModes\b|["']availableDisplayModes["'])\s*:/.exec(body);
+      if (keyMatch) {
+        add(braceStart + keyMatch.index, keyMatch[0].length, 'appCapabilities.availableDisplayModes');
+      }
+    }
+  }
+
+  // Constructor: new App(info, { availableDisplayModes: ... })
+  const ctorRe = /\bnew\s+(?:[A-Za-z_$][\w$]*\s*\.\s*)?App\s*\(/g;
+  while ((m = ctorRe.exec(code)) !== null) {
+    const openParen = m.index + m[0].length - 1;
+    const rawArgs = extractBalancedParenArgs(code, openParen);
+    if (rawArgs === null) continue;
+    const args = splitCallArgs(rawArgs);
+    if (args.length < 2) continue;
+    const secondArg = args[1];
+    if (/^\{\s*[\s\S]*?(?:\bavailableDisplayModes\b|["']availableDisplayModes["'])\s*:/.test(secondArg)) {
+      add(m.index, m[0].length, 'new App(info, { availableDisplayModes })');
+    }
+  }
+
+  return matches.sort((a, b) => a.offset - b.offset);
+}
+
 export interface AppHtmlOptions {
   file: string;
   absPath?: string;
@@ -634,7 +908,7 @@ export function inspectAppHtml(html: string, opts: AppHtmlOptions): Finding[] {
     }
   }
 
-  if (enabled.has('MCP_APP_FRAME_NAV_ESCAPE')) {
+  if (enabled.has('MCP_APP_FRAME_NAV_ESCAPE') || enabled.has('MCP_APP_DEPRECATED_CAP_DISPLAY_MODES')) {
     for (const tag of extractScriptTags(cleanedHtml)) {
       const typeAttr = parseHtmlAttr(tag.attrs, 'type')?.trim().toLowerCase();
       if (typeAttr && typeAttr !== 'text/javascript' && typeAttr !== 'application/javascript' && typeAttr !== 'module') {
@@ -642,18 +916,23 @@ export function inspectAppHtml(html: string, opts: AppHtmlOptions): Finding[] {
       }
       if (!tag.body.trim()) continue;
       const bodyStartOffset = tag.bodyStartOffset;
-      for (const hit of findScriptNavEscapes(stripJsCommentsPreservingOffsets(tag.body))) {
+      const strippedBody = stripJsCommentsPreservingOffsets(tag.body);
+      const emitScriptHit = (
+        ruleId: AppRuleId,
+        hit: { offset: number; length: number; sink: string },
+        detail: string,
+      ) => {
         const absOffset = bodyStartOffset + hit.offset;
         const lineIdx = offsetToLineIdx(starts, absOffset);
         const col = (lineIdx === 0 ? startColumn - 1 : 0) + (absOffset - starts[lineIdx]) + 1;
         findings.push(
-          buildAppFinding('MCP_APP_FRAME_NAV_ESCAPE', {
+          buildAppFinding(ruleId, {
             mode: opts.mode,
             file: opts.file,
             line: startLine + lineIdx,
             column: col,
             endColumn: col + hit.length,
-            detail: `frame navigation escape sink "${hit.sink}"`,
+            detail,
             tier: 'warn',
             before: formatHtmlBefore(
               lines,
@@ -667,6 +946,20 @@ export function inspectAppHtml(html: string, opts: AppHtmlOptions): Finding[] {
             source: opts.source,
           }),
         );
+      };
+      if (enabled.has('MCP_APP_FRAME_NAV_ESCAPE')) {
+        for (const hit of findScriptNavEscapes(strippedBody)) {
+          emitScriptHit('MCP_APP_FRAME_NAV_ESCAPE', hit, `frame navigation escape sink "${hit.sink}"`);
+        }
+      }
+      if (enabled.has('MCP_APP_DEPRECATED_CAP_DISPLAY_MODES')) {
+        for (const hit of findScriptDeprecatedCapDisplayModes(strippedBody)) {
+          emitScriptHit(
+            'MCP_APP_DEPRECATED_CAP_DISPLAY_MODES',
+            hit,
+            `deprecated "${hit.sink}" (migrate to resource _meta.ui.availableDisplayModes)`,
+          );
+        }
       }
     }
   }
@@ -738,16 +1031,71 @@ export function applyAppRules(
       if (reason) emitToken('MCP_APP_INVALID_DOMAIN', t, reason, 'error');
     } else if (t.appKind === 'nav-escape' && hasExtApps) {
       emitToken('MCP_APP_FRAME_NAV_ESCAPE', t, `frame navigation escape sink "${t.value}"`, 'warn');
+    } else if (t.appKind === 'tool-resource-meta') {
+      const field = t.appField ?? t.value;
+      emitToken(
+        'MCP_APP_TOOL_RESOURCE_META',
+        t,
+        `resource-only _meta.ui.${field} is declared on a tool instead of a ui:// resource (hosts ignore it on tools)`,
+        'error',
+      );
+    } else if (t.appKind === 'display-modes' && isPlainObject(t.appData)) {
+      for (const issue of validateDisplayModes(t.appData as DisplayModesInput)) {
+        emitToken('MCP_APP_INVALID_DISPLAY_MODE', t, issue, 'error');
+      }
+    } else if (t.appKind === 'deprecated-cap-display-modes' && hasExtApps) {
+      emitToken(
+        'MCP_APP_DEPRECATED_CAP_DISPLAY_MODES',
+        t,
+        `deprecated "${t.appField ?? t.value}" (migrate to resource _meta.ui.availableDisplayModes)`,
+        'warn',
+      );
+    } else if (t.appKind === 'permissions') {
+      for (const issue of validateAppPermissions(t.appData)) {
+        emitToken('MCP_APP_INVALID_PERMISSIONS', t, issue, 'error');
+      }
+    } else if (t.appKind === 'visibility') {
+      for (const issue of validateToolVisibility(t.appData)) {
+        emitToken('MCP_APP_INVALID_VISIBILITY', t, issue, 'error');
+      }
+    } else if (t.appKind === 'flat-resource-uri') {
+      emitToken(
+        'MCP_APP_DEPRECATED_FLAT_URI',
+        t,
+        'deprecated flat _meta["ui/resourceUri"] key (migrate to nested _meta.ui.resourceUri)',
+        'warn',
+      );
+    } else if (t.appKind === 'entrypoint' && isPlainObject(t.appData)) {
+      const payload = t.appData as { entrypoints?: unknown; hasValidResourceUri?: boolean; skipValueCheck?: boolean };
+      if (payload.skipValueCheck) {
+        if (payload.hasValidResourceUri === false) {
+          emitToken(
+            'MCP_APP_INVALID_ENTRYPOINT',
+            t,
+            'tool declares _meta.ui.entrypoints without a valid ui:// resourceUri',
+            'error',
+          );
+        }
+      } else {
+        for (const issue of validateToolEntrypoints(payload.entrypoints, {
+          hasValidResourceUri: payload.hasValidResourceUri,
+        })) {
+          emitToken('MCP_APP_INVALID_ENTRYPOINT', t, issue, 'error');
+        }
+      }
     }
 
     if ((t.appHtml || (t.kind === 'string' && !t.importModule)) && HTML_HINT_RE.test(t.value)) {
+      const htmlEnabled = hasExtApps
+        ? opts.enabled
+        : new Set([...opts.enabled].filter((id) => id !== 'MCP_APP_DEPRECATED_CAP_DISPLAY_MODES'));
       for (const htmlFinding of inspectAppHtml(t.value, {
         file: relPath,
         absPath: opts.absPath,
         mode: 'scan',
         startLine: t.line,
         startColumn: t.col ?? 1,
-        enabled: opts.enabled,
+        enabled: htmlEnabled,
         source: opts.source,
         sourceLines: lines,
       })) {
@@ -768,13 +1116,20 @@ export interface ProbeAppsOptions {
   tools: unknown[];
   serverCapabilities?: Record<string, unknown> | null;
   readResource: (uri: string) => Promise<{ result?: any; error?: { code?: number; message?: string } }>;
+  listResources?: () => Promise<{ result?: any; error?: { code?: number; message?: string } }>;
 }
 
 interface ExtractedUiMeta {
   hasUiResourceRef: boolean;
+  hasFlatUri: boolean;
   resourceUri: unknown;
   cspCandidates: unknown[];
   domainCandidates: unknown[];
+  permissionsCandidates: unknown[];
+  displayModeCandidates: DisplayModesInput[];
+  visibilityCandidates: unknown[];
+  entrypointCandidates: unknown[];
+  toolResourceMetaKeys: string[];
 }
 
 function extractUiMeta(meta: unknown): ExtractedUiMeta | null {
@@ -791,6 +1146,11 @@ function extractUiMeta(meta: unknown): ExtractedUiMeta | null {
   let resourceUri: unknown = undefined;
   const cspCandidates: unknown[] = [];
   const domainCandidates: unknown[] = [];
+  const permissionsCandidates: unknown[] = [];
+  const displayModeCandidates: DisplayModesInput[] = [];
+  const visibilityCandidates: unknown[] = [];
+  const entrypointCandidates: unknown[] = [];
+  const toolResourceMetaKeys: string[] = [];
 
   for (const ui of uiCandidates) {
     if ('resourceUri' in ui && ui.resourceUri !== undefined) {
@@ -799,12 +1159,39 @@ function extractUiMeta(meta: unknown): ExtractedUiMeta | null {
     }
     if ('csp' in ui && ui.csp !== undefined) cspCandidates.push(ui.csp);
     if ('domain' in ui && ui.domain !== undefined) domainCandidates.push(ui.domain);
+    if ('permissions' in ui && ui.permissions !== undefined) permissionsCandidates.push(ui.permissions);
+    const hasAvail = 'availableDisplayModes' in ui && ui.availableDisplayModes !== undefined;
+    const hasPref = 'preferredDisplayMode' in ui && ui.preferredDisplayMode !== undefined;
+    if (hasAvail || hasPref) {
+      displayModeCandidates.push({
+        hasAvailable: hasAvail,
+        availableDisplayModes: ui.availableDisplayModes,
+        hasPreferred: hasPref,
+        preferredDisplayMode: ui.preferredDisplayMode,
+      });
+    }
+    if ('visibility' in ui && ui.visibility !== undefined) visibilityCandidates.push(ui.visibility);
+    if ('entrypoints' in ui && ui.entrypoints !== undefined) entrypointCandidates.push(ui.entrypoints);
+    for (const key of validateToolResourceMetaPlacement(ui)) {
+      if (!toolResourceMetaKeys.includes(key)) toolResourceMetaKeys.push(key);
+    }
   }
   if (hasFlatUri) {
     hasUiResourceRef = true;
     if (resourceUri === undefined) resourceUri = meta['ui/resourceUri'];
   }
-  return { hasUiResourceRef, resourceUri, cspCandidates, domainCandidates };
+  return {
+    hasUiResourceRef,
+    hasFlatUri,
+    resourceUri,
+    cspCandidates,
+    domainCandidates,
+    permissionsCandidates,
+    displayModeCandidates,
+    visibilityCandidates,
+    entrypointCandidates,
+    toolResourceMetaKeys,
+  };
 }
 
 function decodeResourceHtml(item: Record<string, unknown>): string | null {
@@ -821,7 +1208,8 @@ function decodeResourceHtml(item: Record<string, unknown>): string | null {
 
 /**
  * Validate MCP App tools, server `io.modelcontextprotocol/ui` extension
- * capability, and de-duplicated `resources/read` HTML payloads during `probe`.
+ * capability, best-effort `resources/list` metadata, and de-duplicated
+ * `resources/read` HTML/metadata payloads during `probe`.
  */
 export async function inspectProbeApps(
   opts: ProbeAppsOptions,
@@ -835,7 +1223,7 @@ export async function inspectProbeApps(
     findings.push(buildAppFinding(ruleId, { mode: 'probe', file: opts.targetLabel, line: 1, detail, before, tier }));
   };
 
-  const pushCspAndDomain = (subject: string, uiMeta: ExtractedUiMeta) => {
+  const pushResourceUiMeta = (subject: string, uiMeta: ExtractedUiMeta, includeV220Fields: boolean) => {
     for (const csp of uiMeta.cspCandidates) {
       for (const issue of validateCspConfig(csp)) {
         pushProbe(
@@ -857,27 +1245,104 @@ export async function inspectProbeApps(
         );
       }
     }
+    if (!includeV220Fields) return;
+    for (const perm of uiMeta.permissionsCandidates) {
+      for (const reason of validateAppPermissions(perm)) {
+        pushProbe(
+          'MCP_APP_INVALID_PERMISSIONS',
+          `${subject} ${reason}`,
+          `${subject} _meta.ui.permissions: ${JSON.stringify(perm)}`,
+          'error',
+        );
+      }
+    }
+    for (const dm of uiMeta.displayModeCandidates) {
+      for (const reason of validateDisplayModes(dm)) {
+        pushProbe(
+          'MCP_APP_INVALID_DISPLAY_MODE',
+          `${subject} _meta.ui: ${reason}`,
+          `${subject} _meta.ui display modes: ${JSON.stringify({
+            ...(dm.hasAvailable ? { availableDisplayModes: dm.availableDisplayModes } : {}),
+            ...(dm.hasPreferred ? { preferredDisplayMode: dm.preferredDisplayMode } : {}),
+          })}`,
+          'error',
+        );
+      }
+    }
   };
 
   for (const rawTool of opts.tools) {
     if (!isPlainObject(rawTool)) continue;
     const toolName = typeof rawTool.name === 'string' ? rawTool.name : '(unnamed tool)';
     const uiMeta = extractUiMeta(rawTool._meta);
-    if (!uiMeta || !uiMeta.hasUiResourceRef) continue;
-    sawUiTool = true;
+    if (!uiMeta) continue;
+    const hasRelevantMeta =
+      uiMeta.hasUiResourceRef ||
+      uiMeta.entrypointCandidates.length > 0 ||
+      uiMeta.visibilityCandidates.length > 0 ||
+      uiMeta.toolResourceMetaKeys.length > 0;
+    if (!hasRelevantMeta) continue;
+    if (uiMeta.hasUiResourceRef || uiMeta.entrypointCandidates.length > 0) {
+      sawUiTool = true;
+    }
 
-    const uri = uiMeta.resourceUri;
-    if (typeof uri !== 'string' || !isValidUiResourceUri(uri)) {
+    if (uiMeta.hasFlatUri) {
       pushProbe(
-        'MCP_APP_INVALID_RESOURCE_URI',
-        `tool "${toolName}" _meta.ui.resourceUri (${JSON.stringify(uri)}) must start with ui://`,
-        `tool "${toolName}" _meta.ui.resourceUri: ${JSON.stringify(uri)}`,
+        'MCP_APP_DEPRECATED_FLAT_URI',
+        `tool "${toolName}" uses deprecated flat _meta["ui/resourceUri"] (migrate to _meta.ui.resourceUri)`,
+        `tool "${toolName}" _meta["ui/resourceUri"]: ${JSON.stringify(uiMeta.resourceUri)}`,
+        'warn',
+      );
+    }
+
+    let hasValidUri = false;
+    if (uiMeta.hasUiResourceRef) {
+      const uri = uiMeta.resourceUri;
+      if (typeof uri !== 'string' || !isValidUiResourceUri(uri)) {
+        pushProbe(
+          'MCP_APP_INVALID_RESOURCE_URI',
+          `tool "${toolName}" _meta.ui.resourceUri (${JSON.stringify(uri)}) must start with ui://`,
+          `tool "${toolName}" _meta.ui.resourceUri: ${JSON.stringify(uri)}`,
+          'error',
+        );
+      } else {
+        hasValidUri = true;
+        uniqueUris.add(uri);
+      }
+    }
+
+    if (uiMeta.toolResourceMetaKeys.length > 0) {
+      pushProbe(
+        'MCP_APP_TOOL_RESOURCE_META',
+        `tool "${toolName}" declares resource-only _meta.ui keys (${uiMeta.toolResourceMetaKeys.join(', ')}) on the tool instead of a ui:// resource`,
+        `tool "${toolName}" _meta.ui keys: ${JSON.stringify(uiMeta.toolResourceMetaKeys)}`,
         'error',
       );
-    } else {
-      uniqueUris.add(uri);
     }
-    pushCspAndDomain(`tool "${toolName}"`, uiMeta);
+
+    for (const vis of uiMeta.visibilityCandidates) {
+      for (const reason of validateToolVisibility(vis)) {
+        pushProbe(
+          'MCP_APP_INVALID_VISIBILITY',
+          `tool "${toolName}" ${reason}`,
+          `tool "${toolName}" _meta.ui.visibility: ${JSON.stringify(vis)}`,
+          'error',
+        );
+      }
+    }
+
+    for (const ep of uiMeta.entrypointCandidates) {
+      for (const reason of validateToolEntrypoints(ep, { hasValidResourceUri: hasValidUri })) {
+        pushProbe(
+          'MCP_APP_INVALID_ENTRYPOINT',
+          `tool "${toolName}" ${reason}`,
+          `tool "${toolName}" _meta.ui.entrypoints: ${JSON.stringify(ep)}`,
+          'error',
+        );
+      }
+    }
+
+    pushResourceUiMeta(`tool "${toolName}"`, uiMeta, false);
   }
 
   if (!sawUiTool) return { findings, notes };
@@ -898,6 +1363,40 @@ export async function inspectProbeApps(
         before: `capabilities.extensions = ${JSON.stringify(ext ?? null)}`,
         after: rt.after,
       });
+    }
+  }
+
+  if (opts.listResources) {
+    try {
+      const listResp = await opts.listResources();
+      if (listResp.error) {
+        if (listResp.error.code === -32601) {
+          notes.push('ext-apps: resources/list not implemented (-32601), skipped connection-time resource metadata check');
+        } else {
+          notes.push(
+            `ext-apps: resources/list returned error ${listResp.error.code ?? '?'} ${listResp.error.message ?? ''}`.trim(),
+          );
+        }
+      } else if (Array.isArray(listResp.result?.resources)) {
+        let listedUiCount = 0;
+        for (const res of listResp.result.resources) {
+          if (!isPlainObject(res) || typeof res.uri !== 'string' || !res.uri.startsWith('ui://')) continue;
+          listedUiCount++;
+          if (res.mimeType !== undefined && (typeof res.mimeType !== 'string' || !isValidMcpAppMimeType(res.mimeType))) {
+            pushProbe(
+              'MCP_APP_MISSING_MIME_PROFILE',
+              `resources/list entry "${res.uri}" declares mimeType ${JSON.stringify(res.mimeType)} instead of "text/html;profile=mcp-app"`,
+              `resources/list("${res.uri}").mimeType: ${JSON.stringify(res.mimeType)}`,
+              'error',
+            );
+          }
+          const resUiMeta = extractUiMeta(res._meta);
+          if (resUiMeta) pushResourceUiMeta(`resources/list entry "${res.uri}"`, resUiMeta, true);
+        }
+        notes.push(`ext-apps: inspected ${listedUiCount} ui:// entry(ies) from resources/list`);
+      }
+    } catch (err) {
+      notes.push(`ext-apps: resources/list failed: ${(err as Error).message}`);
     }
   }
 
@@ -934,7 +1433,7 @@ export async function inspectProbeApps(
         );
       }
       const itemUiMeta = extractUiMeta(item._meta);
-      if (itemUiMeta) pushCspAndDomain(`resource "${itemUri}"`, itemUiMeta);
+      if (itemUiMeta) pushResourceUiMeta(`resource "${itemUri}"`, itemUiMeta, true);
       const html = decodeResourceHtml(item);
       if (html) {
         findings.push(

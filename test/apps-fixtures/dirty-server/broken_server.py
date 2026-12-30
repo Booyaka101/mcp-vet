@@ -4,10 +4,23 @@ mcp = MCPServer("broken-app")
 
 TOOL_META = {
     "_meta": {
+        "ui/resourceUri": "ui://app/legacy.html",
         "ui": {
             "resourceUri": "/relative/app.html",
             "csp": {"frameDomains": ["https://*"]},
             "domain": "widget.example.com/app",
+            "visibility": ["agent"],
+            "entrypoints": [{"type": "sidebar"}],
+        }
+    }
+}
+
+RESOURCE_META = {
+    "_meta": {
+        "ui": {
+            "availableDisplayModes": ["inline"],
+            "preferredDisplayMode": "pip",
+            "permissions": {"camera": True},
         }
     }
 }

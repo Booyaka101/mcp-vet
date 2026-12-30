@@ -111,6 +111,14 @@ export type RuntimeRuleId =
   | 'app-invalid-domain'
   | 'app-frame-ancestors'
   | 'app-frame-nav-escape'
+  // added in 0.21.0: @modelcontextprotocol/ext-apps v2.2.0 metadata, placement, permissions & display-mode contracts
+  | 'app-tool-resource-meta'
+  | 'app-invalid-display-mode'
+  | 'app-deprecated-cap-display-modes'
+  | 'app-invalid-permissions'
+  | 'app-invalid-visibility'
+  | 'app-deprecated-flat-uri'
+  | 'app-invalid-entrypoint'
   // stateful negative-space protocol & readOnlyHint schema-boundary wire fuzzer
   | 'fuzz-protocol-accepted'
   | 'fuzz-server-crash'
@@ -150,6 +158,13 @@ export const ALL_RUNTIME_RULE_IDS: RuntimeRuleId[] = [
   'app-invalid-domain',
   'app-frame-ancestors',
   'app-frame-nav-escape',
+  'app-tool-resource-meta',
+  'app-invalid-display-mode',
+  'app-deprecated-cap-display-modes',
+  'app-invalid-permissions',
+  'app-invalid-visibility',
+  'app-deprecated-flat-uri',
+  'app-invalid-entrypoint',
   'fuzz-protocol-accepted',
   'fuzz-server-crash',
   'fuzz-readonly-mutation',
@@ -322,7 +337,14 @@ export type AppRuleId =
   | 'MCP_APP_UNSAFE_CSP'
   | 'MCP_APP_INVALID_DOMAIN'
   | 'MCP_APP_FRAME_ANCESTORS'
-  | 'MCP_APP_FRAME_NAV_ESCAPE';
+  | 'MCP_APP_FRAME_NAV_ESCAPE'
+  | 'MCP_APP_TOOL_RESOURCE_META'
+  | 'MCP_APP_INVALID_DISPLAY_MODE'
+  | 'MCP_APP_DEPRECATED_CAP_DISPLAY_MODES'
+  | 'MCP_APP_INVALID_PERMISSIONS'
+  | 'MCP_APP_INVALID_VISIBILITY'
+  | 'MCP_APP_DEPRECATED_FLAT_URI'
+  | 'MCP_APP_INVALID_ENTRYPOINT';
 
 export const ALL_APP_RULE_IDS: AppRuleId[] = [
   'MCP_APP_INVALID_RESOURCE_URI',
@@ -331,6 +353,13 @@ export const ALL_APP_RULE_IDS: AppRuleId[] = [
   'MCP_APP_INVALID_DOMAIN',
   'MCP_APP_FRAME_ANCESTORS',
   'MCP_APP_FRAME_NAV_ESCAPE',
+  'MCP_APP_TOOL_RESOURCE_META',
+  'MCP_APP_INVALID_DISPLAY_MODE',
+  'MCP_APP_DEPRECATED_CAP_DISPLAY_MODES',
+  'MCP_APP_INVALID_PERMISSIONS',
+  'MCP_APP_INVALID_VISIBILITY',
+  'MCP_APP_DEPRECATED_FLAT_URI',
+  'MCP_APP_INVALID_ENTRYPOINT',
 ];
 
 /** Any violation id: static pattern, runtime probe category, plugin rule, SDK migration rule, security rule, client audit rule, or MCP App rule. */
@@ -493,9 +522,23 @@ export interface Token {
    * MCP Apps (`@modelcontextprotocol/ext-apps`) semantic tag emitted by AST
    * analyzers and consumed by `src/apps.ts`.
    */
-  appKind?: 'resource-uri' | 'mime-type' | 'csp-origin' | 'domain' | 'nav-escape';
+  appKind?:
+    | 'resource-uri'
+    | 'mime-type'
+    | 'csp-origin'
+    | 'domain'
+    | 'nav-escape'
+    | 'tool-resource-meta'
+    | 'display-modes'
+    | 'permissions'
+    | 'visibility'
+    | 'flat-resource-uri'
+    | 'entrypoint'
+    | 'deprecated-cap-display-modes';
   /** Optional field/context label for `appKind` (e.g. `connectDomains`, `missing-mimeType`). */
   appField?: string;
+  /** Structured literal payload extracted by AST analyzers for MCP Apps validators. */
+  appData?: unknown;
   /** True when a string token came from a TemplateExpression containing HTML. */
   appHtml?: boolean;
 }

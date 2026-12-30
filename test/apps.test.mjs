@@ -20,6 +20,11 @@ const {
   classifyCspOrigin,
   validateCspConfig,
   validateAppDomain,
+  validateToolResourceMetaPlacement,
+  validateDisplayModes,
+  validateAppPermissions,
+  validateToolVisibility,
+  validateToolEntrypoints,
   inspectAppHtml,
   inspectProbeApps,
 } = require('../dist/apps.js');
@@ -172,7 +177,7 @@ test('inspectAppHtml flags frame-ancestors and non-hash nav escapes while ignori
 });
 
 test('APP_RULES and app RuntimeRuleIds carry valid metadata and no /draft/ docUrls', () => {
-  assert.equal(ALL_APP_RULE_IDS.length, 6);
+  assert.equal(ALL_APP_RULE_IDS.length, 13);
   for (const id of ALL_APP_RULE_IDS) {
     const r = APP_RULES[id];
     assert.ok(r && r.docUrl && !r.docUrl.includes('/draft/'), id);
@@ -185,10 +190,97 @@ test('APP_RULES and app RuntimeRuleIds carry valid metadata and no /draft/ docUr
     'app-invalid-domain',
     'app-frame-ancestors',
     'app-frame-nav-escape',
+    'app-tool-resource-meta',
+    'app-invalid-display-mode',
+    'app-deprecated-cap-display-modes',
+    'app-invalid-permissions',
+    'app-invalid-visibility',
+    'app-deprecated-flat-uri',
+    'app-invalid-entrypoint',
   ]) {
     const r = RUNTIME_RULES[id];
     assert.ok(r && r.docUrl && !r.docUrl.includes('/draft/'), id);
   }
+});
+
+test('ext-apps v2.2.0 shared validators cover placement, display modes, permissions, visibility, and entrypoints', () => {
+  assert.deepEqual(validateToolResourceMetaPlacement({ resourceUri: 'ui://a/v.html', visibility: ['model'] }), []);
+  assert.deepEqual(
+    validateToolResourceMetaPlacement({
+      resourceUri: 'ui://a/v.html',
+      csp: {},
+      permissions: {},
+      domain: 'a.example.com',
+      prefers_border: true,
+      availableDisplayModes: ['inline'],
+      preferred_display_mode: 'inline',
+    }),
+    ['csp', 'permissions', 'domain', 'prefersBorder', 'availableDisplayModes', 'preferredDisplayMode'],
+  );
+
+  assert.deepEqual(
+    validateDisplayModes({ availableDisplayModes: ['inline', 'fullscreen', 'pip'], preferredDisplayMode: 'fullscreen' }),
+    [],
+  );
+  assert.ok(validateDisplayModes({ availableDisplayModes: [] }).length > 0);
+  assert.ok(validateDisplayModes({ availableDisplayModes: 'inline' }).length > 0);
+  assert.ok(validateDisplayModes({ availableDisplayModes: ['modal'] }).length > 0);
+  assert.ok(
+    validateDisplayModes({ availableDisplayModes: ['inline'], preferredDisplayMode: 'fullscreen' }).some((m) =>
+      m.includes('not listed in sibling availableDisplayModes'),
+    ),
+  );
+  assert.ok(validateDisplayModes({ preferredDisplayMode: 'popup' }).length > 0);
+
+  assert.deepEqual(
+    validateAppPermissions({ camera: {}, microphone: {}, geolocation: {}, clipboardWrite: {} }),
+    [],
+  );
+  assert.ok(validateAppPermissions({ camera: true }).some((m) => m.includes('plain object')));
+  assert.ok(validateAppPermissions({ 'clipboard-write': {} }).some((m) => m.includes('clipboardWrite')));
+  assert.ok(validateAppPermissions(['camera']).some((m) => m.includes('array')));
+  assert.ok(validateAppPermissions({ notifications: {} }).some((m) => m.includes('unknown permission key')));
+
+  assert.deepEqual(validateToolVisibility(['model']), []);
+  assert.deepEqual(validateToolVisibility(['model', 'app']), []);
+  assert.ok(validateToolVisibility([]).length > 0);
+  assert.ok(validateToolVisibility('model').length > 0);
+  assert.ok(validateToolVisibility(['agent']).some((m) => m.includes('unknown visibility scope')));
+
+  assert.deepEqual(
+    validateToolEntrypoints(
+      [{ type: 'global' }, { type: 'thread', title: 'Chat view' }, { type: 'com.example/custom-panel' }],
+      { hasValidResourceUri: true },
+    ),
+    [],
+  );
+  assert.ok(validateToolEntrypoints([], { hasValidResourceUri: true }).length > 0);
+  assert.ok(validateToolEntrypoints('global', { hasValidResourceUri: true }).length > 0);
+  assert.ok(validateToolEntrypoints(['global'], { hasValidResourceUri: true }).length > 0);
+  assert.ok(validateToolEntrypoints([{}], { hasValidResourceUri: true }).length > 0);
+  assert.ok(
+    validateToolEntrypoints([{ type: 'sidebar' }], { hasValidResourceUri: true }).some((m) =>
+      m.includes('reverse-domain'),
+    ),
+  );
+  assert.ok(
+    validateToolEntrypoints([{ type: 'global' }], { hasValidResourceUri: false }).some((m) =>
+      m.includes('without a valid ui:// resourceUri'),
+    ),
+  );
+
+  const html = [
+    '<html><body><script>',
+    '// appCapabilities.availableDisplayModes',
+    'const x = appCapabilities.availableDisplayModes;',
+    'const y = new App({ name: "a", version: "1" }, { availableDisplayModes: ["inline"] });',
+    'const z = { appCapabilities: { availableDisplayModes: ["pip"] } };',
+    '</script></body></html>',
+  ].join('\n');
+  const capFindings = inspectAppHtml(html, { file: 'cap.html', mode: 'scan' }).filter(
+    (f) => f.patternId === 'MCP_APP_DEPRECATED_CAP_DISPLAY_MODES',
+  );
+  assert.equal(capFindings.length, 3, JSON.stringify(capFindings, null, 2));
 });
 
 // ---------------------------------------------------------------------------
@@ -201,13 +293,34 @@ test('clean MCP App server + HTML + TSX view produces zero findings', () => {
   assert.deepEqual(res.findings, []);
 });
 
-test('dirty MCP App fixtures trigger all 6 MCP_APP_* rules across TS, TSX, Python, and HTML', () => {
+test('dirty MCP App fixtures trigger all 13 MCP_APP_* rules across TS, TSX, Python, and HTML', () => {
   const res = runScan([join(appFixtures, 'dirty-server'), '--json']);
   assert.equal(res.status, 1, 'BREAKING MCP App findings fail default gate');
   const detected = new Set(res.findings.map((f) => f.patternId));
   for (const id of ALL_APP_RULE_IDS) {
     assert.ok(detected.has(id), `expected ${id} in ${[...detected].join(', ')}`);
   }
+
+  // Verify Python AST catches the v2.2.0 metadata rules as well
+  const pyIds = new Set(res.findings.filter((f) => f.file === 'broken_server.py').map((f) => f.patternId));
+  for (const id of [
+    'MCP_APP_TOOL_RESOURCE_META',
+    'MCP_APP_INVALID_DISPLAY_MODE',
+    'MCP_APP_INVALID_PERMISSIONS',
+    'MCP_APP_INVALID_VISIBILITY',
+    'MCP_APP_DEPRECATED_FLAT_URI',
+    'MCP_APP_INVALID_ENTRYPOINT',
+  ]) {
+    assert.ok(pyIds.has(id), `expected Python ${id} in ${[...pyIds].join(', ')}`);
+  }
+
+  // Verify both TSX and HTML trigger MCP_APP_DEPRECATED_CAP_DISPLAY_MODES
+  assert.ok(
+    res.findings.some((f) => f.file === 'broken-view.tsx' && f.patternId === 'MCP_APP_DEPRECATED_CAP_DISPLAY_MODES'),
+  );
+  assert.ok(
+    res.findings.some((f) => f.file === 'broken-view.html' && f.patternId === 'MCP_APP_DEPRECATED_CAP_DISPLAY_MODES'),
+  );
 
   // Verify TS, TSX, Python, and HTML files all produced findings
   const files = new Set(res.findings.map((f) => f.file));
@@ -400,6 +513,7 @@ test('HTTP probe validates MCP Apps over Streamable HTTP (clean vs broken + --no
       'app-invalid-domain',
       'app-frame-ancestors',
       'app-frame-nav-escape',
+      'app-tool-resource-meta',
     ]) {
       assert.ok(ids.has(id), `expected ${id} in ${[...ids].join(', ')}`);
     }
@@ -409,5 +523,89 @@ test('HTTP probe validates MCP Apps over Streamable HTTP (clean vs broken + --no
     assert.deepEqual(noApps.findings, []);
   } finally {
     brokenSrv.kill();
+  }
+
+  const v220Srv = await startHttpFixture('apps-v220-broken');
+  try {
+    const v220 = await runProbeJson(['--spec-version', '2026-07-28', v220Srv.url]);
+    assert.equal(v220.status, 1, v220.stderr);
+    const ids = new Set(v220.findings.map((f) => f.patternId));
+    for (const id of [
+      'app-tool-resource-meta',
+      'app-invalid-visibility',
+      'app-invalid-entrypoint',
+      'app-invalid-display-mode',
+      'app-invalid-permissions',
+    ]) {
+      assert.ok(ids.has(id), `expected HTTP ${id} in ${[...ids].join(', ')}`);
+    }
+  } finally {
+    v220Srv.kill();
+  }
+});
+
+test('probe catches all ext-apps v2.2.0 violations over stdio including resources/list and tolerates -32601', async () => {
+  const serverPath = join(probeFixtures, 'server-apps.mjs');
+  const res = await runProbeJson(['--spec-version', '2026-07-28', serverPath, 'v220-broken']);
+  assert.equal(res.status, 1, res.stderr);
+  const ids = new Set(res.findings.map((f) => f.patternId));
+  for (const id of [
+    'app-tool-resource-meta',
+    'app-invalid-visibility',
+    'app-invalid-entrypoint',
+    'app-invalid-display-mode',
+    'app-invalid-permissions',
+    'app-deprecated-flat-uri',
+    'app-deprecated-cap-display-modes',
+  ]) {
+    assert.ok(ids.has(id), `expected stdio v2.2.0 ${id} in ${[...ids].join(', ')}`);
+  }
+  assert.ok(
+    res.findings.some((f) => f.patternId === 'app-invalid-permissions' && f.explanation.includes('clipboardWrite')),
+    'resources/list entry metadata should be inspected',
+  );
+  assert.ok(
+    res.findings.some((f) => f.patternId === 'app-invalid-entrypoint' && f.explanation.includes('without a valid ui://')),
+    'tool declaring entrypoints without resourceUri should be flagged',
+  );
+
+  // Unit check: inspectProbeApps tolerates -32601 from listResources cleanly
+  const tolerated = await inspectProbeApps({
+    targetLabel: 'no-list-server',
+    tools: [{ name: 't1', _meta: { ui: { resourceUri: 'ui://app/ok.html', entrypoints: [{ type: 'com.acme/open' }] } } }],
+    serverCapabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } },
+    listResources: async () => ({ error: { code: -32601, message: 'Method not found' } }),
+    readResource: async (uri) => ({
+      result: { contents: [{ uri, mimeType: 'text/html;profile=mcp-app', text: '<html><body>ok</body></html>' }] },
+    }),
+  });
+  assert.deepEqual(tolerated.findings, []);
+  assert.ok(tolerated.notes.some((n) => n.includes('-32601')));
+});
+
+test('non-MCP TS code with generic permissions, visibility, entrypoints, and App constructor stays clean', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mcp-vet-apps-neg-'));
+  try {
+    writeFileSync(
+      join(dir, 'generic.ts'),
+      [
+        'class App { constructor(public info: unknown, public caps: unknown) {} }',
+        'export const cfg = {',
+        '  ui: {',
+        '    availableDisplayModes: ["modal"],',
+        '    permissions: { camera: true },',
+        '    visibility: ["private"],',
+        '    entrypoints: [{ type: "sidebar" }],',
+        '  },',
+        '};',
+        'export const a = new App({ name: "web" }, { availableDisplayModes: ["inline"] });',
+      ].join('\n'),
+      'utf8',
+    );
+    const res = runScan([dir, '--json']);
+    assert.equal(res.status, 0, JSON.stringify(res.findings, null, 2));
+    assert.deepEqual(res.findings, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

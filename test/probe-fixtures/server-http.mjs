@@ -27,6 +27,7 @@ const MODES = [
   'poisoned',
   'apps-clean',
   'apps-broken',
+  'apps-v220-broken',
 ];
 const mode = MODES.includes(process.argv[2]) ? process.argv[2] : 'requires-init';
 
@@ -74,8 +75,22 @@ const APPS_CLEAN_TOOL = {
   _meta: {
     ui: {
       resourceUri: 'ui://charts/main.html',
+      visibility: ['model', 'app'],
+      entrypoints: [{ type: 'global' }, { type: 'thread' }],
+    },
+  },
+};
+
+const APPS_V220_BROKEN_TOOL = {
+  name: 'view_v220_broken',
+  description: 'Render broken v2.2.0 chart view.',
+  inputSchema: { $schema: 'https://json-schema.org/draft/2020-12/schema', type: 'object' },
+  _meta: {
+    ui: {
+      resourceUri: 'ui://charts/v220.html',
       csp: { connectDomains: ['https://api.example.com'] },
-      domain: 'chart.example.com',
+      visibility: ['agent'],
+      entrypoints: [{ type: 'sidebar' }],
     },
   },
 };
@@ -210,7 +225,9 @@ const server = createServer((req, res) => {
             ? [APPS_CLEAN_TOOL]
             : mode === 'apps-broken'
               ? [APPS_BROKEN_TOOL]
-              : [MODERN_TOOL];
+              : mode === 'apps-v220-broken'
+                ? [APPS_V220_BROKEN_TOOL]
+                : [MODERN_TOOL];
       return json({
         jsonrpc: '2.0',
         id: msg.id,
@@ -219,7 +236,7 @@ const server = createServer((req, res) => {
     }
     if (msg.method === 'server/discover') {
       const capabilities =
-        mode === 'apps-clean'
+        mode === 'apps-clean' || mode === 'apps-v220-broken'
           ? {
               tools: {},
               resources: {},
@@ -239,6 +256,61 @@ const server = createServer((req, res) => {
         },
       });
     }
+    if (msg.method === 'resources/list') {
+      if (mode === 'apps-clean') {
+        return json({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            resultType: 'complete',
+            resources: [
+              {
+                uri: 'ui://charts/main.html',
+                name: 'Main Chart',
+                mimeType: 'text/html;profile=mcp-app',
+                _meta: {
+                  ui: {
+                    csp: { connectDomains: ['https://api.example.com'] },
+                    domain: 'chart.example.com',
+                    availableDisplayModes: ['inline', 'fullscreen'],
+                    preferredDisplayMode: 'inline',
+                    permissions: { geolocation: {} },
+                  },
+                },
+              },
+            ],
+            ttlMs: 60000,
+            cacheScope: 'private',
+          },
+        });
+      }
+      if (mode === 'apps-v220-broken') {
+        return json({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            resultType: 'complete',
+            resources: [
+              {
+                uri: 'ui://charts/v220.html',
+                name: 'Broken v220 Chart',
+                mimeType: 'text/html;profile=mcp-app',
+                _meta: {
+                  ui: {
+                    availableDisplayModes: ['inline'],
+                    preferredDisplayMode: 'fullscreen',
+                    permissions: { camera: true },
+                  },
+                },
+              },
+            ],
+            ttlMs: 60000,
+            cacheScope: 'private',
+          },
+        });
+      }
+      return rpcError(-32601, 'Method not found');
+    }
     if (msg.method === 'resources/read') {
       if (mode === 'apps-clean' && msg.params?.uri === 'ui://charts/main.html') {
         return json({
@@ -250,7 +322,32 @@ const server = createServer((req, res) => {
               {
                 uri: 'ui://charts/main.html',
                 mimeType: 'text/html;profile=mcp-app',
+                _meta: {
+                  ui: {
+                    csp: { connectDomains: ['https://api.example.com'] },
+                    domain: 'chart.example.com',
+                    availableDisplayModes: ['inline', 'fullscreen'],
+                    preferredDisplayMode: 'inline',
+                    permissions: { geolocation: {} },
+                  },
+                },
                 text: '<html><body><script>location.hash = "#ready";</script></body></html>',
+              },
+            ],
+          },
+        });
+      }
+      if (mode === 'apps-v220-broken' && msg.params?.uri === 'ui://charts/v220.html') {
+        return json({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            resultType: 'complete',
+            contents: [
+              {
+                uri: 'ui://charts/v220.html',
+                mimeType: 'text/html;profile=mcp-app',
+                text: '<html><body>ok</body></html>',
               },
             ],
           },
