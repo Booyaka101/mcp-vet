@@ -4,6 +4,12 @@ All notable changes to `mcp-vet` are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.1] - 2026-12-30
+
+### Fixed
+
+- Updated the `@ts-morph/common` `minimatch` override floor to `^11.0.25` and locked `minimatch@11.0.28`, `@isaacs/nonrecursive-glob-match@1.1.13`, and `brace-expansion@5.1.6` to resolve Dependabot alert #38 while clearing the 72h dependency cooldown guard.
+
 ## [0.21.0]
 
 ### Added
