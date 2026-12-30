@@ -4,6 +4,26 @@ All notable changes to `mcp-vet` are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.0]
+
+### Added
+
+- Full `@modelcontextprotocol/ext-apps` v2.2.0 metadata, placement, permissions, visibility, entrypoint, and display-mode validation across static TS/JS/TSX (`src/ts-analyzer.ts`), Python (`src/python/mcp_ast_scan.py`), HTML (`src/apps.ts`), and live `mcp-vet probe` runs (`src/probe.ts`, `src/apps.ts`), with zero Chromium and zero new runtime dependencies.
+- Seven new shared MCP Apps rules registered in `AppRuleId`/`ALL_APP_RULE_IDS`, `RuntimeRuleId`/`ALL_RUNTIME_RULE_IDS`, `APP_RULES`, `RUNTIME_RULES`, `schema/mcpvetrc.schema.json`, and `src/index.ts`, anchored to `EXT_APPS_SPEC_URL` and `EXT_APPS_V220_URL` (`src/constants.ts`):
+  - `MCP_APP_TOOL_RESOURCE_META` / `app-tool-resource-meta` (`BREAKING` / `ERROR`): flags resource-only `_meta.ui` keys (`csp`, `permissions`, `domain`, `prefersBorder`, `availableDisplayModes`, `preferredDisplayMode`) declared on tools instead of `ui://` resources, where hosts silently ignore them.
+  - `MCP_APP_INVALID_DISPLAY_MODE` / `app-invalid-display-mode` (`BREAKING` / `ERROR`): validates `_meta.ui.availableDisplayModes` and `_meta.ui.preferredDisplayMode` against `McpUiDisplayMode` (`"inline" | "fullscreen" | "pip"`), including non-empty array checks and sibling `availableDisplayModes` membership.
+  - `MCP_APP_DEPRECATED_CAP_DISPLAY_MODES` / `app-deprecated-cap-display-modes` (`DEPRECATED` / `WARN`): flags deprecated `appCapabilities.availableDisplayModes` and `new App(info, { availableDisplayModes })` in ext-apps-gated TS/JS/TSX and HTML inline `<script>` blocks.
+  - `MCP_APP_INVALID_PERMISSIONS` / `app-invalid-permissions` (`BREAKING` / `ERROR`): validates `_meta.ui.permissions` keys (`camera`, `microphone`, `geolocation`, `clipboardWrite`) as plain `{}` objects, catching boolean values (`camera: true`), arrays, kebab-case `"clipboard-write"`, and unknown keys.
+  - `MCP_APP_INVALID_VISIBILITY` / `app-invalid-visibility` (`BREAKING` / `ERROR`): validates tool `_meta.ui.visibility` against `McpUiToolVisibility` (`"model" | "app"`).
+  - `MCP_APP_DEPRECATED_FLAT_URI` / `app-deprecated-flat-uri` (`DEPRECATED` / `WARN`): flags deprecated flat `_meta["ui/resourceUri"]` while still validating its `ui://` URI value.
+  - `MCP_APP_INVALID_ENTRYPOINT` / `app-invalid-entrypoint` (`BREAKING` / `ERROR`): validates v2.2.0 tool `_meta.ui.entrypoints` against `McpUiEntrypoint[]` (`{ type: "global" | "thread" | "<reverse-domain>/<name>" }`) and flags tools declaring `entrypoints` without a valid `ui://` `resourceUri`.
+- Best-effort `resources/list` inspection in `inspectProbeApps` (`src/apps.ts`, `src/probe.ts`), tolerating `-32601 Method not found` while validating connection-time `ui://` entries alongside `resources/read` `contents[]`.
+- Exported `EXT_APPS_V220_URL`, `RESOURCE_ONLY_UI_KEYS`, `validateToolResourceMetaPlacement`, `validateDisplayModes`, `validateAppPermissions`, `validateToolVisibility`, and `validateToolEntrypoints` from `src/index.ts`.
+
+### Fixed
+
+- Moved `csp` and `domain` from tool metadata onto `ui://` resources in `mcp-vet`'s own clean MCP Apps test fixtures (`test/apps-fixtures/clean-server/server.ts`, `test/probe-fixtures/server-apps.mjs`, and `test/probe-fixtures/server-http.mjs`) so clean fixtures reflect the spec's resource-level metadata placement.
+
 ## [0.20.0]
 
 ### Added
