@@ -874,3 +874,100 @@ test('ext-apps v2.2.0 satisfies/as-const, entrypoint spread/shorthand, Python @m
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ext-apps v2.2.0 computed/dynamic keys in TS and Python, non-null appCapabilities, and flat URI field naming', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mcp-vet-apps-computed-'));
+  try {
+    writeFileSync(
+      join(dir, 'computed.ts'),
+      [
+        "import { registerAppTool, registerAppResource, RESOURCE_URI_META_KEY } from '@modelcontextprotocol/ext-apps/server';",
+        'declare const server: any; declare const ctx: any;',
+        'declare const MY_PERM: string; declare const EP_KEY: string; declare const MIME_KEY: string;',
+        'const m1 = (ctx.appCapabilities)?.availableDisplayModes;',
+        'const m2 = ctx.appCapabilities!.availableDisplayModes;',
+        'registerAppTool(server, "clean_computed", {',
+        '  inputSchema: {},',
+        '  _meta: {',
+        '    [RESOURCE_URI_META_KEY]: "ui://app/v.html",',
+        '    ui: { entrypoints: [{ [EP_KEY]: "global" }] },',
+        '  },',
+        '}, async () => ({ contents: [{ uri: "ui://app/v.html", [MIME_KEY]: "text/html;profile=mcp-app", text: "<html></html>" }] }));',
+        'registerAppTool(server, "computed_literal_flat", {',
+        '  inputSchema: {},',
+        '  _meta: {',
+        '    ["ui/resourceUri"]: "https://bad.example/view.html",',
+        '    ui: { entrypoints: [{ ["type"]: "sidebar" }] },',
+        '  },',
+        '}, async () => ({}));',
+        'registerAppResource(server, "res", "ui://app/v.html", { mimeType: "text/html;profile=mcp-app" }, async () => ({',
+        '  contents: [{',
+        '    uri: "ui://app/v.html",',
+        '    mimeType: "text/html;profile=mcp-app",',
+        '    _meta: { ui: { permissions: { [MY_PERM]: {} } } },',
+        '    text: "<html><body>ok</body></html>",',
+        '  }, {',
+        '    uri: "ui://app/v2.html",',
+        '    mimeType: "text/html;profile=mcp-app",',
+        '    _meta: { ui: { permissions: { [MY_PERM]: {}, camera: true } } },',
+        '    text: "<html><body>ok</body></html>",',
+        '  }],',
+        '}));',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(dir, 'dynamic_keys.py'),
+      [
+        'from mcp.server.mcpserver import MCPServer',
+        'RESOURCE_URI_META_KEY = "ui/resourceUri"',
+        'EP_KEY = "type"',
+        'PERM_KEY = "camera"',
+        'MIME_KEY = "mimeType"',
+        'CLEAN_TOOL = {"inputSchema": {}, "_meta": {RESOURCE_URI_META_KEY: "ui://app/v.html", "ui": {"entrypoints": [{EP_KEY: "global"}]}}}',
+        'CLEAN_RES = {"uri": "ui://app/v.html", MIME_KEY: "text/html;profile=mcp-app", "text": "<html></html>", "_meta": {"ui": {"permissions": {PERM_KEY: {}}}}}',
+        'BAD_RES = {"uri": "ui://app/v2.html", "mimeType": "text/html;profile=mcp-app", "text": "<html></html>", "_meta": {"ui": {"permissions": {PERM_KEY: {}, "camera": True}}}}',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const res = runScan([dir, '--json']);
+    const tsFindings = res.findings.filter((f) => f.file === 'computed.ts');
+    assert.equal(
+      tsFindings.filter((f) => f.patternId === 'MCP_APP_DEPRECATED_CAP_DISPLAY_MODES').length,
+      2,
+      JSON.stringify(tsFindings, null, 2),
+    );
+    assert.equal(
+      tsFindings.filter((f) => f.patternId === 'MCP_APP_DEPRECATED_FLAT_URI').length,
+      1,
+      JSON.stringify(tsFindings, null, 2),
+    );
+    const badFlatUri = tsFindings.find((f) => f.patternId === 'MCP_APP_INVALID_RESOURCE_URI');
+    assert.ok(
+      badFlatUri && badFlatUri.explanation.includes('_meta["ui/resourceUri"]'),
+      JSON.stringify(tsFindings, null, 2),
+    );
+    const epFindings = tsFindings.filter((f) => f.patternId === 'MCP_APP_INVALID_ENTRYPOINT');
+    assert.equal(epFindings.length, 1, JSON.stringify(epFindings, null, 2));
+    assert.ok(epFindings[0].explanation.includes('"sidebar"'), JSON.stringify(epFindings[0]));
+    const permFindings = tsFindings.filter((f) => f.patternId === 'MCP_APP_INVALID_PERMISSIONS');
+    assert.equal(permFindings.length, 1, JSON.stringify(permFindings, null, 2));
+    assert.ok(permFindings[0].explanation.includes('camera'), JSON.stringify(permFindings[0]));
+    assert.equal(
+      tsFindings.filter((f) => f.patternId === 'MCP_APP_MISSING_MIME_PROFILE').length,
+      0,
+      JSON.stringify(tsFindings, null, 2),
+    );
+
+    const pyFindings = res.findings.filter((f) => f.file === 'dynamic_keys.py');
+    assert.deepEqual(
+      pyFindings.map((f) => f.patternId),
+      ['MCP_APP_INVALID_PERMISSIONS'],
+      JSON.stringify(pyFindings, null, 2),
+    );
+    assert.ok(pyFindings[0].explanation.includes('camera'), JSON.stringify(pyFindings[0]));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

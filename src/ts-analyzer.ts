@@ -54,13 +54,19 @@ const APP_RESOURCE_ONLY_KEYS: Record<string, string> = {
 const STATIC_UNRESOLVED = Symbol('unresolved');
 const HTML_HINT_RE = /<(?:!doctype\s+html|html|head|meta|script|body)\b/i;
 
+function isTransparentWrapper(node: Node): boolean {
+  const k = node.getKind();
+  return (
+    k === SyntaxKind.ParenthesizedExpression ||
+    k === SyntaxKind.AsExpression ||
+    k === SyntaxKind.SatisfiesExpression ||
+    k === SyntaxKind.NonNullExpression
+  );
+}
+
 function unwrapExpr(node: Node): Node {
   let cur = node;
-  while (
-    cur.getKind() === SyntaxKind.ParenthesizedExpression ||
-    cur.getKind() === SyntaxKind.AsExpression ||
-    cur.getKind() === SyntaxKind.SatisfiesExpression
-  ) {
+  while (isTransparentWrapper(cur)) {
     cur = (cur as any).getExpression();
   }
   return cur;
@@ -68,12 +74,7 @@ function unwrapExpr(node: Node): Node {
 
 function unwrapParent(node: Node): Node | undefined {
   let cur = node.getParent();
-  while (
-    cur &&
-    (cur.getKind() === SyntaxKind.ParenthesizedExpression ||
-      cur.getKind() === SyntaxKind.AsExpression ||
-      cur.getKind() === SyntaxKind.SatisfiesExpression)
-  ) {
+  while (cur && isTransparentWrapper(cur)) {
     cur = cur.getParent();
   }
   return cur;
@@ -113,10 +114,10 @@ function extractStaticLiteral(
   }
   if (k === SyntaxKind.ObjectLiteralExpression) {
     const out: Record<string, unknown> = {};
-    let hasSpread = false;
+    let hasDynamic = false;
     for (const prop of cur.asKind(SyntaxKind.ObjectLiteralExpression)!.getProperties()) {
       if (prop.getKind() === SyntaxKind.SpreadAssignment) {
-        hasSpread = true;
+        hasDynamic = true;
         continue;
       }
       if (prop.getKind() === SyntaxKind.ShorthandPropertyAssignment) {
@@ -125,7 +126,10 @@ function extractStaticLiteral(
       }
       if (prop.getKind() !== SyntaxKind.PropertyAssignment) continue;
       const pName = safePropName(prop);
-      if (!pName) continue;
+      if (!pName) {
+        hasDynamic = true;
+        continue;
+      }
       const val = extractStaticLiteral(
         prop.asKind(SyntaxKind.PropertyAssignment)!.getInitializer(),
         depth + 1,
@@ -137,7 +141,7 @@ function extractStaticLiteral(
       }
       out[pName] = val;
     }
-    if (hasSpread && !('type' in out) && (requireTypeOnSpread || Object.keys(out).length === 0)) {
+    if (hasDynamic && !('type' in out) && (requireTypeOnSpread || Object.keys(out).length === 0)) {
       return STATIC_UNRESOLVED;
     }
     return out;
@@ -306,6 +310,9 @@ function safePropName(node: Node): string | undefined {
     const nk = nameNode.getKind();
     if (nk === SyntaxKind.StringLiteral || nk === SyntaxKind.NoSubstitutionTemplateLiteral) {
       return (nameNode as any).getLiteralValue();
+    }
+    if (nk === SyntaxKind.ComputedPropertyName) {
+      return stringLitValue(nameNode.asKind(SyntaxKind.ComputedPropertyName)!.getExpression());
     }
     return pa.getName();
   } catch {
@@ -819,15 +826,18 @@ export function analyzeTs(absPath: string, text: string): Token[] {
         if (from) {
           tokens.push({ kind: 'name', value: name, line, col, importName: true, importFrom: from });
         }
-        if (name === 'availableDisplayModes' && /(?:^|\.)appCapabilities$/.test(objectText)) {
-          tokens.push({
-            kind: 'name',
-            value: 'appCapabilities.availableDisplayModes',
-            line,
-            col,
-            appKind: 'deprecated-cap-display-modes',
-            appField: 'appCapabilities.availableDisplayModes',
-          });
+        if (name === 'availableDisplayModes') {
+          const unwrappedObjText = unwrapExpr(pae.getExpression()).getText();
+          if (/(?:^|\.)appCapabilities$/.test(unwrappedObjText)) {
+            tokens.push({
+              kind: 'name',
+              value: 'appCapabilities.availableDisplayModes',
+              line,
+              col,
+              appKind: 'deprecated-cap-display-modes',
+              appField: 'appCapabilities.availableDisplayModes',
+            });
+          }
         }
       } catch {
         /* ignore */
@@ -970,7 +980,8 @@ export function analyzeTs(absPath: string, text: string): Token[] {
     };
     for (const pa of sf.getDescendantsOfKind(SyntaxKind.PropertyAssignment)) {
       try {
-        const name = safePropName(pa) ?? pa.getName();
+        const name = safePropName(pa);
+        if (!name) continue;
         // `sessionIdGenerator: undefined` / `sessionId: undefined` (or null) is
         // the migrated, stateless form.
         let benign = false;
@@ -1053,16 +1064,23 @@ export function analyzeTs(absPath: string, text: string): Token[] {
     for (const obj of sf.getDescendantsOfKind(SyntaxKind.ObjectLiteralExpression)) {
       try {
         const props = obj.getProperties();
-        const hasSpread = props.some((p) => p.getKind() === SyntaxKind.SpreadAssignment);
+        let hasDynamicProp = false;
         const propMap = new Map<string, Node>();
         let uiUriNode: Node | undefined;
         let hasBody = false;
         let hasMime = false;
         for (const p of props) {
           const pk = p.getKind();
+          if (pk === SyntaxKind.SpreadAssignment) {
+            hasDynamicProp = true;
+            continue;
+          }
           if (pk !== SyntaxKind.PropertyAssignment && pk !== SyntaxKind.ShorthandPropertyAssignment) continue;
           const pName = safePropName(p);
-          if (!pName) continue;
+          if (!pName) {
+            hasDynamicProp = true;
+            continue;
+          }
           propMap.set(pName, p);
           if (pName === 'uri') {
             const v = stringLitValue(propInit(p));
@@ -1073,7 +1091,7 @@ export function analyzeTs(absPath: string, text: string): Token[] {
             hasMime = true;
           }
         }
-        if (!hasSpread && uiUriNode && hasBody && !hasMime) {
+        if (!hasDynamicProp && uiUriNode && hasBody && !hasMime) {
           const { line, col } = posOf(uiUriNode);
           tokens.push({ kind: 'key', value: 'uri', line, col, appKind: 'mime-type', appField: 'missing-mimeType' });
         }
@@ -1159,23 +1177,27 @@ export function analyzeTs(absPath: string, text: string): Token[] {
           const epNode = propMap.get('entrypoints');
           if (epNode) {
             const uriProp = propMap.get('resourceUri') ?? propMap.get('resource_uri');
-            let hasValidResourceUri = hasSpread;
+            let hasValidResourceUri = hasDynamicProp;
             if (uriProp) {
               const uriLit = stringLitValue(propInit(uriProp));
               hasValidResourceUri =
                 uriLit !== undefined ? /^ui:\/\/[^\s/]+(?:\/[^\s]*)?$/.test(uriLit.trim()) : true;
             } else {
-              // Check sibling flat `_meta['ui/resourceUri']` or spread in `_meta`
+              // Check sibling flat `_meta['ui/resourceUri']`, spread, or dynamic computed key in `_meta`
               const metaObj = parentPa?.getParent()?.asKind(SyntaxKind.ObjectLiteralExpression);
               if (metaObj) {
-                if (metaObj.getProperties().some((mp) => mp.getKind() === SyntaxKind.SpreadAssignment)) {
-                  hasValidResourceUri = true;
-                }
                 for (const mp of metaObj.getProperties()) {
-                  if (mp.getKind() === SyntaxKind.PropertyAssignment && safePropName(mp) === 'ui/resourceUri') {
-                    const flatLit = stringLitValue(propInit(mp));
-                    hasValidResourceUri =
-                      flatLit !== undefined ? /^ui:\/\/[^\s/]+(?:\/[^\s]*)?$/.test(flatLit.trim()) : true;
+                  if (mp.getKind() === SyntaxKind.SpreadAssignment) {
+                    hasValidResourceUri = true;
+                  } else if (mp.getKind() === SyntaxKind.PropertyAssignment) {
+                    const mpName = safePropName(mp);
+                    if (!mpName) {
+                      hasValidResourceUri = true;
+                    } else if (mpName === 'ui/resourceUri') {
+                      const flatLit = stringLitValue(propInit(mp));
+                      hasValidResourceUri =
+                        flatLit !== undefined ? /^ui:\/\/[^\s/]+(?:\/[^\s]*)?$/.test(flatLit.trim()) : true;
+                    }
                   }
                 }
               }

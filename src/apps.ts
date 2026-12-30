@@ -1073,7 +1073,8 @@ export function applyAppRules(
 
   for (const t of tokens) {
     if (t.appKind === 'resource-uri' && !isValidUiResourceUri(t.value)) {
-      emitToken('MCP_APP_INVALID_RESOURCE_URI', t, `_meta.ui.resourceUri "${t.value}" must start with ui://`, 'error');
+      const uriField = t.appField === 'ui/resourceUri' ? '_meta["ui/resourceUri"]' : '_meta.ui.resourceUri';
+      emitToken('MCP_APP_INVALID_RESOURCE_URI', t, `${uriField} "${t.value}" must start with ui://`, 'error');
     } else if (t.appKind === 'mime-type') {
       if (t.appField === 'missing-mimeType') {
         emitToken('MCP_APP_MISSING_MIME_PROFILE', t, 'ui:// resource response omits mimeType "text/html;profile=mcp-app"', 'error');
