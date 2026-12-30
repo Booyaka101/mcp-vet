@@ -447,8 +447,11 @@ class Scanner:
         if isinstance(node, ast.Dict):
             dict_keys = {}
             dict_key_nodes = {}
+            has_dict_unpack = False
             for k, v in zip(node.keys, node.values):
-                if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                if k is None:
+                    has_dict_unpack = True
+                elif isinstance(k, ast.Constant) and isinstance(k.value, str):
                     dict_keys[k.value] = v
                     dict_key_nodes[k.value] = k
             has_ui_sibling = any(sk in dict_keys for sk in APP_UI_SIBLINGS)
@@ -456,7 +459,7 @@ class Scanner:
             uri_str = uri_node.value if isinstance(uri_node, ast.Constant) and isinstance(uri_node.value, str) else None
             in_ui_dict = bool(APP_UI_ANCESTORS.intersection(key_path)) or has_ui_sibling
 
-            if uri_str and uri_str.startswith("ui://") and ("text" in dict_keys or "blob" in dict_keys) and "mimeType" not in dict_keys and "mime_type" not in dict_keys:
+            if not has_dict_unpack and uri_str and uri_str.startswith("ui://") and ("text" in dict_keys or "blob" in dict_keys) and "mimeType" not in dict_keys and "mime_type" not in dict_keys:
                 self.tokens.append({
                     "kind": "key", "value": "uri", "line": uri_node.lineno,
                     "col": self._col(uri_node), "appKind": "mime-type", "appField": "missing-mimeType"
@@ -465,9 +468,12 @@ class Scanner:
             if key_path and key_path[-1] in APP_UI_STRICT_ANCESTORS:
                 meta_parent = getattr(node, "parent", None)
                 meta_dict = {}
+                meta_has_unpack = False
                 if isinstance(meta_parent, ast.Dict):
                     for mk, mv in zip(meta_parent.keys, meta_parent.values):
-                        if isinstance(mk, ast.Constant) and isinstance(mk.value, str):
+                        if mk is None:
+                            meta_has_unpack = True
+                        elif isinstance(mk, ast.Constant) and isinstance(mk.value, str):
                             meta_dict[mk.value] = mv
                 owner_parent = getattr(meta_parent, "parent", None) if meta_parent is not None else None
                 owner_dict = {}
@@ -540,7 +546,7 @@ class Scanner:
                     if uri_val_node is None:
                         uri_val_node = meta_dict.get("ui/resourceUri")
                     if uri_val_node is None:
-                        has_valid_uri = False
+                        has_valid_uri = has_dict_unpack or meta_has_unpack
                     elif isinstance(uri_val_node, ast.Constant) and isinstance(uri_val_node.value, str):
                         has_valid_uri = bool(_UI_URI_RE.match(uri_val_node.value.strip()))
                     else:

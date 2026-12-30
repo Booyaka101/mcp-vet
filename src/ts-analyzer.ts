@@ -130,7 +130,6 @@ function isToolUiObject(uiObj: Node, propMap: Map<string, Node>): boolean {
     let hasUri = false;
     let hasBody = false;
     for (const p of ownerObj.getProperties()) {
-      if (p.getKind() !== SyntaxKind.PropertyAssignment) continue;
       const pName = safePropName(p);
       if (pName === 'uri') hasUri = true;
       else if (pName === 'text' || pName === 'blob') hasBody = true;
@@ -270,8 +269,14 @@ function safePropName(node: Node): string | undefined {
   const pa =
     node.asKind(SyntaxKind.PropertyAssignment) ??
     node.asKind(SyntaxKind.ShorthandPropertyAssignment);
+  if (!pa) return undefined;
   try {
-    return pa?.getName();
+    const nameNode = pa.getNameNode();
+    const nk = nameNode.getKind();
+    if (nk === SyntaxKind.StringLiteral || nk === SyntaxKind.NoSubstitutionTemplateLiteral) {
+      return (nameNode as any).getLiteralValue();
+    }
+    return pa.getName();
   } catch {
     return undefined;
   }
@@ -938,7 +943,7 @@ export function analyzeTs(absPath: string, text: string): Token[] {
     };
     for (const pa of sf.getDescendantsOfKind(SyntaxKind.PropertyAssignment)) {
       try {
-        const name = pa.getName();
+        const name = safePropName(pa) ?? pa.getName();
         // `sessionIdGenerator: undefined` / `sessionId: undefined` (or null) is
         // the migrated, stateless form.
         let benign = false;
@@ -1023,6 +1028,11 @@ export function analyzeTs(absPath: string, text: string): Token[] {
         /* computed / unusual key */
       }
     }
+    const propInit = (p: Node) => p.asKind(SyntaxKind.PropertyAssignment)?.getInitializer();
+    const propNameNode = (p: Node) =>
+      p.asKind(SyntaxKind.PropertyAssignment)?.getNameNode() ??
+      p.asKind(SyntaxKind.ShorthandPropertyAssignment)!.getNameNode();
+
     for (const obj of sf.getDescendantsOfKind(SyntaxKind.ObjectLiteralExpression)) {
       try {
         const props = obj.getProperties();
@@ -1032,12 +1042,13 @@ export function analyzeTs(absPath: string, text: string): Token[] {
         let hasBody = false;
         let hasMime = false;
         for (const p of props) {
-          if (p.getKind() !== SyntaxKind.PropertyAssignment) continue;
+          const pk = p.getKind();
+          if (pk !== SyntaxKind.PropertyAssignment && pk !== SyntaxKind.ShorthandPropertyAssignment) continue;
           const pName = safePropName(p);
           if (!pName) continue;
           propMap.set(pName, p);
           if (pName === 'uri') {
-            const v = stringLitValue(p.asKind(SyntaxKind.PropertyAssignment)!.getInitializer());
+            const v = stringLitValue(propInit(p));
             if (v && v.startsWith('ui://')) uiUriNode = p;
           } else if (pName === 'text' || pName === 'blob') {
             hasBody = true;
@@ -1058,7 +1069,7 @@ export function analyzeTs(absPath: string, text: string): Token[] {
             for (const [pName, pNode] of propMap.entries()) {
               const canonical = APP_RESOURCE_ONLY_KEYS[pName];
               if (!canonical) continue;
-              const { line, col } = posOf(pNode.asKind(SyntaxKind.PropertyAssignment)!.getNameNode());
+              const { line, col } = posOf(propNameNode(pNode));
               tokens.push({
                 kind: 'key',
                 value: pName,
@@ -1073,17 +1084,13 @@ export function analyzeTs(absPath: string, text: string): Token[] {
           const availNode = propMap.get('availableDisplayModes') ?? propMap.get('available_display_modes');
           const prefNode = propMap.get('preferredDisplayMode') ?? propMap.get('preferred_display_mode');
           if (availNode || prefNode) {
-            const availVal = availNode
-              ? extractStaticLiteral(availNode.asKind(SyntaxKind.PropertyAssignment)!.getInitializer())
-              : STATIC_UNRESOLVED;
-            const prefVal = prefNode
-              ? extractStaticLiteral(prefNode.asKind(SyntaxKind.PropertyAssignment)!.getInitializer())
-              : STATIC_UNRESOLVED;
+            const availVal = availNode ? extractStaticLiteral(propInit(availNode)) : STATIC_UNRESOLVED;
+            const prefVal = prefNode ? extractStaticLiteral(propInit(prefNode)) : STATIC_UNRESOLVED;
             const hasAvail = availVal !== STATIC_UNRESOLVED;
             const hasPref = prefVal !== STATIC_UNRESOLVED;
             if (hasAvail || hasPref) {
               const anchor = availNode ?? prefNode!;
-              const { line, col } = posOf(anchor.asKind(SyntaxKind.PropertyAssignment)!.getNameNode());
+              const { line, col } = posOf(propNameNode(anchor));
               tokens.push({
                 kind: 'key',
                 value: safePropName(anchor) ?? 'availableDisplayModes',
@@ -1102,9 +1109,9 @@ export function analyzeTs(absPath: string, text: string): Token[] {
 
           const permNode = propMap.get('permissions');
           if (permNode) {
-            const permVal = extractStaticLiteral(permNode.asKind(SyntaxKind.PropertyAssignment)!.getInitializer());
+            const permVal = extractStaticLiteral(propInit(permNode));
             if (permVal !== STATIC_UNRESOLVED) {
-              const { line, col } = posOf(permNode.asKind(SyntaxKind.PropertyAssignment)!.getNameNode());
+              const { line, col } = posOf(propNameNode(permNode));
               tokens.push({
                 kind: 'key',
                 value: 'permissions',
@@ -1118,9 +1125,9 @@ export function analyzeTs(absPath: string, text: string): Token[] {
 
           const visNode = propMap.get('visibility');
           if (visNode) {
-            const visVal = extractStaticLiteral(visNode.asKind(SyntaxKind.PropertyAssignment)!.getInitializer());
+            const visVal = extractStaticLiteral(propInit(visNode));
             if (visVal !== STATIC_UNRESOLVED) {
-              const { line, col } = posOf(visNode.asKind(SyntaxKind.PropertyAssignment)!.getNameNode());
+              const { line, col } = posOf(propNameNode(visNode));
               tokens.push({
                 kind: 'key',
                 value: 'visibility',
@@ -1135,27 +1142,29 @@ export function analyzeTs(absPath: string, text: string): Token[] {
           const epNode = propMap.get('entrypoints');
           if (epNode) {
             const uriProp = propMap.get('resourceUri') ?? propMap.get('resource_uri');
-            let hasValidResourceUri = false;
+            let hasValidResourceUri = hasSpread;
             if (uriProp) {
-              const uriInit = uriProp.asKind(SyntaxKind.PropertyAssignment)!.getInitializer();
-              const uriLit = stringLitValue(uriInit);
+              const uriLit = stringLitValue(propInit(uriProp));
               hasValidResourceUri =
                 uriLit !== undefined ? /^ui:\/\/[^\s/]+(?:\/[^\s]*)?$/.test(uriLit.trim()) : true;
             } else {
-              // Check sibling flat `_meta['ui/resourceUri']`
+              // Check sibling flat `_meta['ui/resourceUri']` or spread in `_meta`
               const metaObj = parentPa?.getParent()?.asKind(SyntaxKind.ObjectLiteralExpression);
               if (metaObj) {
+                if (metaObj.getProperties().some((mp) => mp.getKind() === SyntaxKind.SpreadAssignment)) {
+                  hasValidResourceUri = true;
+                }
                 for (const mp of metaObj.getProperties()) {
                   if (mp.getKind() === SyntaxKind.PropertyAssignment && safePropName(mp) === 'ui/resourceUri') {
-                    const flatLit = stringLitValue(mp.asKind(SyntaxKind.PropertyAssignment)!.getInitializer());
+                    const flatLit = stringLitValue(propInit(mp));
                     hasValidResourceUri =
                       flatLit !== undefined ? /^ui:\/\/[^\s/]+(?:\/[^\s]*)?$/.test(flatLit.trim()) : true;
                   }
                 }
               }
             }
-            const epVal = extractStaticLiteral(epNode.asKind(SyntaxKind.PropertyAssignment)!.getInitializer());
-            const { line, col } = posOf(epNode.asKind(SyntaxKind.PropertyAssignment)!.getNameNode());
+            const epVal = extractStaticLiteral(propInit(epNode));
+            const { line, col } = posOf(propNameNode(epNode));
             if (epVal !== STATIC_UNRESOLVED) {
               tokens.push({
                 kind: 'key',
@@ -1183,7 +1192,19 @@ export function analyzeTs(absPath: string, text: string): Token[] {
     }
     for (const sp of sf.getDescendantsOfKind(SyntaxKind.ShorthandPropertyAssignment)) {
       try {
-        emitKey(sp.getNameNode(), sp.getName());
+        const spName = sp.getName();
+        emitKey(sp.getNameNode(), spName);
+        if (spName === 'availableDisplayModes' && getPropKeyChain(sp).includes('appCapabilities')) {
+          const { line, col } = posOf(sp.getNameNode());
+          tokens.push({
+            kind: 'key',
+            value: 'availableDisplayModes',
+            line,
+            col,
+            appKind: 'deprecated-cap-display-modes',
+            appField: 'appCapabilities.availableDisplayModes',
+          });
+        }
       } catch {
         /* ignore */
       }

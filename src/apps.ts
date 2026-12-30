@@ -332,7 +332,8 @@ export function validateDisplayModes(input: DisplayModesInput): string[] {
   if (checkAvail) {
     const avail = input.availableDisplayModes;
     if (!Array.isArray(avail)) {
-      issues.push(`availableDisplayModes must be a non-empty array of "inline" | "fullscreen" | "pip" (got ${typeof avail})`);
+      const kind = avail === null ? 'null' : typeof avail;
+      issues.push(`availableDisplayModes must be a non-empty array of "inline" | "fullscreen" | "pip" (got ${kind})`);
     } else if (avail.length === 0) {
       issues.push('availableDisplayModes must not be empty');
     } else {
@@ -925,7 +926,8 @@ function extractScriptTags(html: string): { attrs: string; body: string; bodySta
 
 /**
  * Inspect an HTML document (standalone `.html`, inline HTML string, or live
- * `resources/read` HTML) for `MCP_APP_FRAME_ANCESTORS` and `MCP_APP_FRAME_NAV_ESCAPE`.
+ * `resources/read` HTML) for `MCP_APP_FRAME_ANCESTORS`,
+ * `MCP_APP_FRAME_NAV_ESCAPE`, and `MCP_APP_DEPRECATED_CAP_DISPLAY_MODES`.
  */
 export function inspectAppHtml(html: string, opts: AppHtmlOptions): Finding[] {
   if (!html) return [];
@@ -1095,9 +1097,8 @@ export function applyAppRules(
         'error',
       );
     } else if (t.appKind === 'display-modes' && isPlainObject(t.appData)) {
-      for (const issue of validateDisplayModes(t.appData as DisplayModesInput)) {
-        emitToken('MCP_APP_INVALID_DISPLAY_MODE', t, issue, 'error');
-      }
+      const issues = validateDisplayModes(t.appData as DisplayModesInput);
+      if (issues.length > 0) emitToken('MCP_APP_INVALID_DISPLAY_MODE', t, issues.join('; '), 'error');
     } else if (t.appKind === 'deprecated-cap-display-modes' && hasExtApps) {
       emitToken(
         'MCP_APP_DEPRECATED_CAP_DISPLAY_MODES',
@@ -1106,13 +1107,11 @@ export function applyAppRules(
         'warn',
       );
     } else if (t.appKind === 'permissions') {
-      for (const issue of validateAppPermissions(t.appData)) {
-        emitToken('MCP_APP_INVALID_PERMISSIONS', t, issue, 'error');
-      }
+      const issues = validateAppPermissions(t.appData);
+      if (issues.length > 0) emitToken('MCP_APP_INVALID_PERMISSIONS', t, issues.join('; '), 'error');
     } else if (t.appKind === 'visibility') {
-      for (const issue of validateToolVisibility(t.appData)) {
-        emitToken('MCP_APP_INVALID_VISIBILITY', t, issue, 'error');
-      }
+      const issues = validateToolVisibility(t.appData);
+      if (issues.length > 0) emitToken('MCP_APP_INVALID_VISIBILITY', t, issues.join('; '), 'error');
     } else if (t.appKind === 'flat-resource-uri') {
       emitToken(
         'MCP_APP_DEPRECATED_FLAT_URI',
@@ -1132,11 +1131,10 @@ export function applyAppRules(
           );
         }
       } else {
-        for (const issue of validateToolEntrypoints(payload.entrypoints, {
+        const issues = validateToolEntrypoints(payload.entrypoints, {
           hasValidResourceUri: payload.hasValidResourceUri,
-        })) {
-          emitToken('MCP_APP_INVALID_ENTRYPOINT', t, issue, 'error');
-        }
+        });
+        if (issues.length > 0) emitToken('MCP_APP_INVALID_ENTRYPOINT', t, issues.join('; '), 'error');
       }
     }
 
@@ -1176,7 +1174,9 @@ export interface ProbeAppsOptions {
 
 interface ExtractedUiMeta {
   hasUiResourceRef: boolean;
+  hasNestedUri: boolean;
   hasFlatUri: boolean;
+  flatResourceUri: unknown;
   resourceUri: unknown;
   cspCandidates: unknown[];
   domainCandidates: unknown[];
@@ -1195,9 +1195,11 @@ function extractUiMeta(meta: unknown): ExtractedUiMeta | null {
     uiCandidates.push(meta['io.modelcontextprotocol/ui'] as Record<string, unknown>);
   }
   const hasFlatUri = 'ui/resourceUri' in meta && meta['ui/resourceUri'] !== undefined;
+  const flatResourceUri = hasFlatUri ? meta['ui/resourceUri'] : undefined;
   if (uiCandidates.length === 0 && !hasFlatUri) return null;
 
   let hasUiResourceRef = false;
+  let hasNestedUri = false;
   let resourceUri: unknown = undefined;
   const cspCandidates: unknown[] = [];
   const domainCandidates: unknown[] = [];
@@ -1210,6 +1212,7 @@ function extractUiMeta(meta: unknown): ExtractedUiMeta | null {
   for (const ui of uiCandidates) {
     if ('resourceUri' in ui && ui.resourceUri !== undefined) {
       hasUiResourceRef = true;
+      hasNestedUri = true;
       if (resourceUri === undefined) resourceUri = ui.resourceUri;
     }
     if ('csp' in ui && ui.csp !== undefined) cspCandidates.push(ui.csp);
@@ -1233,11 +1236,13 @@ function extractUiMeta(meta: unknown): ExtractedUiMeta | null {
   }
   if (hasFlatUri) {
     hasUiResourceRef = true;
-    if (resourceUri === undefined) resourceUri = meta['ui/resourceUri'];
+    if (resourceUri === undefined) resourceUri = flatResourceUri;
   }
   return {
     hasUiResourceRef,
+    hasNestedUri,
     hasFlatUri,
+    flatResourceUri,
     resourceUri,
     cspCandidates,
     domainCandidates,
@@ -1345,24 +1350,29 @@ export async function inspectProbeApps(
       pushProbe(
         'MCP_APP_DEPRECATED_FLAT_URI',
         `tool "${toolName}" uses deprecated flat _meta["ui/resourceUri"] (migrate to _meta.ui.resourceUri)`,
-        `tool "${toolName}" _meta["ui/resourceUri"]: ${JSON.stringify(uiMeta.resourceUri)}`,
+        `tool "${toolName}" _meta["ui/resourceUri"]: ${JSON.stringify(uiMeta.flatResourceUri)}`,
         'warn',
       );
     }
 
     let hasValidUri = false;
     if (uiMeta.hasUiResourceRef) {
-      const uri = uiMeta.resourceUri;
-      if (typeof uri !== 'string' || !isValidUiResourceUri(uri)) {
-        pushProbe(
-          'MCP_APP_INVALID_RESOURCE_URI',
-          `tool "${toolName}" _meta.ui.resourceUri (${JSON.stringify(uri)}) must start with ui://`,
-          `tool "${toolName}" _meta.ui.resourceUri: ${JSON.stringify(uri)}`,
-          'error',
-        );
-      } else {
-        hasValidUri = true;
-        uniqueUris.add(uri);
+      const checkToolUri = (uriField: string, candidate: unknown) => {
+        if (typeof candidate !== 'string' || !isValidUiResourceUri(candidate)) {
+          pushProbe(
+            'MCP_APP_INVALID_RESOURCE_URI',
+            `tool "${toolName}" ${uriField} (${JSON.stringify(candidate)}) must start with ui://`,
+            `tool "${toolName}" ${uriField}: ${JSON.stringify(candidate)}`,
+            'error',
+          );
+        } else {
+          hasValidUri = true;
+          uniqueUris.add(candidate);
+        }
+      };
+      checkToolUri(uiMeta.hasNestedUri ? '_meta.ui.resourceUri' : '_meta["ui/resourceUri"]', uiMeta.resourceUri);
+      if (uiMeta.hasNestedUri && uiMeta.hasFlatUri && uiMeta.flatResourceUri !== uiMeta.resourceUri) {
+        checkToolUri('_meta["ui/resourceUri"]', uiMeta.flatResourceUri);
       }
     }
 

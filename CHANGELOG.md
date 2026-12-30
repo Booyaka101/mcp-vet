@@ -4,6 +4,17 @@ All notable changes to `mcp-vet` are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.2] - 2026-12-30
+
+### Fixed
+
+- Unquote string-literal object property names in `safePropName` (`src/ts-analyzer.ts`) so quoted TS/JS keys like `'ui/resourceUri'`, `'io.modelcontextprotocol/ui'`, and `'clipboard-write'` match properly during static scans (previously `ts-morph` `getName()` preserved quotes, causing `MCP_APP_DEPRECATED_FLAT_URI`, `'io.modelcontextprotocol/ui'` checks, and sibling flat-URI entrypoint checks to miss in TypeScript files).
+- Preserve and validate deprecated flat `_meta["ui/resourceUri"]` separately from nested `_meta.ui.resourceUri` in `extractUiMeta` and `inspectProbeApps` (`src/apps.ts`), so tools carrying both keys during migration report the exact flat key value and still fail `app-invalid-resource-uri` if the flat URI is malformed.
+- Handle ES6 shorthand properties and object spreads in TypeScript MCP Apps AST extraction (`src/ts-analyzer.ts`) and dict unpacking (`**base`) in Python (`src/python/mcp_ast_scan.py`): avoids false-positive `MCP_APP_INVALID_ENTRYPOINT` and `MCP_APP_MISSING_MIME_PROFILE` on shorthand/spread objects while catching shorthand misplaced tool metadata (`{ resourceUri, csp }`) and `{ appCapabilities: { availableDisplayModes } }`.
+- Join multiple validation issues per static `_meta.ui` property (`display-modes`, `permissions`, `visibility`, `entrypoints`) in `applyAppRules` (`src/apps.ts`) instead of silently dropping secondary issues on the same `(line, col, rule)` deduplication key.
+- Format `null` as `got null` (instead of `got object`) in `validateDisplayModes` (`src/apps.ts`) to match the other v2.2.0 validators.
+- Updated `README.md` Detection Rules table (`13 (+1 probe)` `MCP_APP_*` rules) and Programmatic API export list to match the `0.21.0` ext-apps v2.2.0 API surface.
+
 ## [0.21.1] - 2026-12-30
 
 ### Fixed

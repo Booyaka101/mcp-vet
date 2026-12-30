@@ -304,6 +304,25 @@ test('dirty MCP App fixtures trigger all 13 MCP_APP_* rules across TS, TSX, Pyth
     assert.ok(detected.has(id), `expected ${id} in ${[...detected].join(', ')}`);
   }
 
+  // Verify TS itself catches flat ui/resourceUri, quoted 'clipboard-write', and sibling flat URI
+  const tsDirtyFindings = res.findings.filter((f) => f.file === 'broken-server.ts');
+  assert.ok(
+    tsDirtyFindings.some((f) => f.patternId === 'MCP_APP_DEPRECATED_FLAT_URI'),
+    'TS broken-server.ts should emit MCP_APP_DEPRECATED_FLAT_URI for quoted ui/resourceUri',
+  );
+  assert.ok(
+    tsDirtyFindings.some(
+      (f) => f.patternId === 'MCP_APP_INVALID_PERMISSIONS' && f.explanation.includes('camelCase "clipboardWrite"'),
+    ),
+    'TS broken-server.ts should emit camelCase clipboardWrite guidance for quoted clipboard-write',
+  );
+  assert.ok(
+    tsDirtyFindings.some(
+      (f) => f.patternId === 'MCP_APP_INVALID_ENTRYPOINT' && f.explanation.includes('"sidebar"'),
+    ),
+    'TS broken-server.ts line 67 should recognize sibling flat ui/resourceUri and flag invalid type "sidebar"',
+  );
+
   // Verify Python AST catches the v2.2.0 metadata rules as well
   const pyIds = new Set(res.findings.filter((f) => f.file === 'broken_server.py').map((f) => f.patternId));
   for (const id of [
@@ -640,6 +659,101 @@ test('non-MCP TS code with generic permissions, visibility, entrypoints, and App
     } finally {
       rmSync(pyDir, { recursive: true, force: true });
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ext-apps v2.2.0 edge cases: shorthand/spread TS & Python unpack, dual flat+nested URI probe, null displayModes', async () => {
+  // validateDisplayModes reports null cleanly (not "object")
+  assert.ok(
+    validateDisplayModes({ availableDisplayModes: null }).some((m) => m.includes('got null')),
+  );
+
+  // inspectProbeApps validates both nested resourceUri and flat ui/resourceUri when both exist
+  const dualRes = await inspectProbeApps({
+    targetLabel: 'dual-uri-server',
+    tools: [
+      {
+        name: 'migrating_tool',
+        _meta: {
+          'ui/resourceUri': 'https://legacy.example/bad.html',
+          ui: { resourceUri: 'ui://app/good.html', entrypoints: [{ type: 'global' }] },
+        },
+      },
+    ],
+    serverCapabilities: { extensions: { 'io.modelcontextprotocol/ui': {} } },
+    readResource: async (uri) => ({
+      result: { contents: [{ uri, mimeType: 'text/html;profile=mcp-app', text: '<html><body>ok</body></html>' }] },
+    }),
+  });
+  const flatWarn = dualRes.findings.find((f) => f.patternId === 'app-deprecated-flat-uri');
+  assert.ok(flatWarn && flatWarn.before.includes('https://legacy.example/bad.html'), JSON.stringify(dualRes.findings));
+  const badFlat = dualRes.findings.find((f) => f.patternId === 'app-invalid-resource-uri');
+  assert.ok(badFlat && badFlat.before.includes('https://legacy.example/bad.html'), JSON.stringify(dualRes.findings));
+  assert.ok(!dualRes.findings.some((f) => f.patternId === 'app-invalid-entrypoint'));
+
+  const dir = mkdtempSync(join(tmpdir(), 'mcp-vet-apps-edge-'));
+  try {
+    // TS shorthand + spread: no false positives on shorthand resourceUri/mimeType or spread baseUi,
+    // while shorthand misplaced csp and shorthand appCapabilities.availableDisplayModes are caught
+    writeFileSync(
+      join(dir, 'shorthand.ts'),
+      [
+        "import { registerAppTool } from '@modelcontextprotocol/ext-apps/server';",
+        'declare const server: any;',
+        "const resourceUri = 'ui://app/v.html';",
+        "const mimeType = 'text/html;profile=mcp-app';",
+        "const text = '<html><body>ok</body></html>';",
+        'const baseUi = { resourceUri };',
+        'const csp = { connectDomains: ["https://api.example.com"] };',
+        'const availableDisplayModes = ["inline"];',
+        'registerAppTool(server, "shorthand_ok", {',
+        '  inputSchema: {},',
+        '  _meta: { ui: { resourceUri, entrypoints: [{ type: "global" }] } },',
+        '}, async () => ({ contents: [{ uri: "ui://app/v.html", text, mimeType }] }));',
+        'registerAppTool(server, "spread_ok", {',
+        '  inputSchema: {},',
+        '  _meta: { ui: { ...baseUi, entrypoints: [{ type: "thread" }] } },',
+        '}, async () => ({}));',
+        'registerAppTool(server, "shorthand_csp", {',
+        '  inputSchema: {},',
+        '  _meta: { ui: { resourceUri, csp } },',
+        '}, async () => ({}));',
+        'export const legacyCaps = { appCapabilities: { availableDisplayModes } };',
+        'export const namespacedMeta = {',
+        '  _meta: {',
+        "    'io.modelcontextprotocol/ui': { permissions: { 'clipboard-write': {} } },",
+        '  },',
+        '};',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(dir, 'unpack.py'),
+      [
+        'from mcp.server.mcpserver import MCPServer',
+        'BASE_UI = {"resourceUri": "ui://app/v.html"}',
+        'BASE_RES = {"mimeType": "text/html;profile=mcp-app"}',
+        'TOOL = {"inputSchema": {}, "_meta": {"ui": {**BASE_UI, "entrypoints": [{"type": "global"}]}}}',
+        'RES = {**BASE_RES, "uri": "ui://app/v.html", "text": "<html><body>ok</body></html>"}',
+      ].join('\n'),
+      'utf8',
+    );
+    const res = runScan([dir, '--json']);
+    const tsFindings = res.findings.filter((f) => f.file === 'shorthand.ts');
+    const tsIds = tsFindings.map((f) => f.patternId).sort();
+    assert.deepEqual(
+      tsIds,
+      ['MCP_APP_DEPRECATED_CAP_DISPLAY_MODES', 'MCP_APP_INVALID_PERMISSIONS', 'MCP_APP_TOOL_RESOURCE_META'],
+      JSON.stringify(tsFindings, null, 2),
+    );
+    assert.ok(
+      tsFindings.some((f) => f.patternId === 'MCP_APP_INVALID_PERMISSIONS' && f.explanation.includes('clipboardWrite')),
+      'quoted io.modelcontextprotocol/ui and clipboard-write keys should unquote cleanly',
+    );
+    const pyFindings = res.findings.filter((f) => f.file === 'unpack.py');
+    assert.deepEqual(pyFindings, [], JSON.stringify(pyFindings, null, 2));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
