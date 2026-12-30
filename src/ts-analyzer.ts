@@ -164,14 +164,6 @@ function isToolUiObject(uiObj: Node, propMap: Map<string, Node>): boolean {
   return false;
 }
 
-function unwrapParens(node: Node): Node {
-  let cur = node;
-  while (cur.getKind() === SyntaxKind.ParenthesizedExpression) {
-    cur = (cur as any).getExpression();
-  }
-  return cur;
-}
-
 function stringLitValue(node: Node | undefined): string | undefined {
   if (!node) return undefined;
   const k = node.getKind();
@@ -694,7 +686,7 @@ export function analyzeTs(absPath: string, text: string): Token[] {
           tokens.push({ kind: 'name', value: `${dottedCallee}(...)`, line, col, appKind: 'nav-escape', appField: method });
         } else if (/^(?:(?:window|self|globalThis)\.)?history\.(?:pushState|replaceState)$/.test(dottedCallee)) {
           if (args.length >= 3) {
-            const targetArg = unwrapParens(args[2]);
+            const targetArg = unwrapExpr(args[2]);
             const tk = targetArg.getKind();
             const lit = stringLitValue(targetArg);
             let safe = false;
@@ -890,7 +882,7 @@ export function analyzeTs(absPath: string, text: string): Token[] {
     for (const bin of sf.getDescendantsOfKind(SyntaxKind.BinaryExpression)) {
       try {
         if (bin.getOperatorToken().getKind() !== SyntaxKind.EqualsToken) continue;
-        const left = unwrapParens(bin.getLeft());
+        const left = unwrapExpr(bin.getLeft());
         if (left.getKind() === SyntaxKind.PropertyAccessExpression) {
           const lhsText = left.getText().replace(/\s+/g, '');
           if (

@@ -275,12 +275,15 @@ test('ext-apps v2.2.0 shared validators cover placement, display modes, permissi
     'const x = appCapabilities.availableDisplayModes;',
     'const y = new App({ name: "a", version: "1" }, { availableDisplayModes: ["inline"] });',
     'const z = { appCapabilities: { availableDisplayModes: ["pip"] } };',
+    'const shorthand = new App({ name: "b", version: "1" }, { availableDisplayModes });',
+    'const benignStr = new App({ name: "c", version: "1" }, { title: "availableDisplayModes: inline" });',
+    'const benignNested = new App({ name: "d", version: "1" }, { nested: { availableDisplayModes: ["inline"] } });',
     '</script></body></html>',
   ].join('\n');
   const capFindings = inspectAppHtml(html, { file: 'cap.html', mode: 'scan' }).filter(
     (f) => f.patternId === 'MCP_APP_DEPRECATED_CAP_DISPLAY_MODES',
   );
-  assert.equal(capFindings.length, 3, JSON.stringify(capFindings, null, 2));
+  assert.equal(capFindings.length, 4, JSON.stringify(capFindings, null, 2));
 });
 
 // ---------------------------------------------------------------------------
@@ -605,6 +608,38 @@ test('non-MCP TS code with generic permissions, visibility, entrypoints, and App
     const res = runScan([dir, '--json']);
     assert.equal(res.status, 0, JSON.stringify(res.findings, null, 2));
     assert.deepEqual(res.findings, []);
+
+    // Python parity: sibling flat ui/resourceUri satisfies entrypoint URI check, and inputSchema detects tool csp
+    const pyDir = mkdtempSync(join(tmpdir(), 'mcp-vet-apps-py-'));
+    try {
+      writeFileSync(
+        join(pyDir, 'parity.py'),
+        [
+          'from mcp.server.mcpserver import MCPServer',
+          'LEGACY_TOOL = {',
+          '    "name": "legacy",',
+          '    "inputSchema": {"type": "object"},',
+          '    "_meta": {',
+          '        "ui/resourceUri": "ui://app/v.html",',
+          '        "ui": {"entrypoints": [{"type": "global"}]},',
+          '    },',
+          '}',
+          'MISPLACED_CSP = {',
+          '    "name": "bad_csp",',
+          '    "inputSchema": {"type": "object"},',
+          '    "_meta": {"ui": {"csp": {"connectDomains": ["https://api.example.com"]}}},',
+          '}',
+        ].join('\n'),
+        'utf8',
+      );
+      const pyRes = runScan([pyDir, '--json']);
+      const pyIds = pyRes.findings.map((f) => f.patternId);
+      assert.ok(pyIds.includes('MCP_APP_DEPRECATED_FLAT_URI'));
+      assert.ok(pyIds.includes('MCP_APP_TOOL_RESOURCE_META'));
+      assert.ok(!pyIds.includes('MCP_APP_INVALID_ENTRYPOINT'), JSON.stringify(pyRes.findings, null, 2));
+    } finally {
+      rmSync(pyDir, { recursive: true, force: true });
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -463,7 +463,23 @@ class Scanner:
                 })
 
             if key_path and key_path[-1] in APP_UI_STRICT_ANCESTORS:
-                is_tool_ui = any(tk in dict_keys for tk in APP_TOOL_META_SIBLINGS)
+                meta_parent = getattr(node, "parent", None)
+                meta_dict = {}
+                if isinstance(meta_parent, ast.Dict):
+                    for mk, mv in zip(meta_parent.keys, meta_parent.values):
+                        if isinstance(mk, ast.Constant) and isinstance(mk.value, str):
+                            meta_dict[mk.value] = mv
+                owner_parent = getattr(meta_parent, "parent", None) if meta_parent is not None else None
+                owner_dict = {}
+                if isinstance(owner_parent, ast.Dict):
+                    for ok, ov in zip(owner_parent.keys, owner_parent.values):
+                        if isinstance(ok, ast.Constant) and isinstance(ok.value, str):
+                            owner_dict[ok.value] = ov
+                owner_has_uri_and_body = "uri" in owner_dict and ("text" in owner_dict or "blob" in owner_dict)
+                owner_has_input_schema = "inputSchema" in owner_dict or "input_schema" in owner_dict
+                is_tool_ui = not owner_has_uri_and_body and (
+                    owner_has_input_schema or any(tk in dict_keys for tk in APP_TOOL_META_SIBLINGS)
+                )
                 if is_tool_ui:
                     for dk, k_node in dict_key_nodes.items():
                         canonical = APP_RESOURCE_ONLY_KEYS.get(dk)
@@ -521,6 +537,8 @@ class Scanner:
 
                 if "entrypoints" in dict_keys:
                     uri_val_node = dict_keys.get("resourceUri") or dict_keys.get("resource_uri")
+                    if uri_val_node is None:
+                        uri_val_node = meta_dict.get("ui/resourceUri")
                     if uri_val_node is None:
                         has_valid_uri = False
                     elif isinstance(uri_val_node, ast.Constant) and isinstance(uri_val_node.value, str):

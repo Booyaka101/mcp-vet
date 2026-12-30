@@ -71,8 +71,17 @@ const VALID_DISPLAY_MODES = new Set(['inline', 'fullscreen', 'pip']);
 const VALID_PERMISSION_KEYS = new Set(['camera', 'microphone', 'geolocation', 'clipboardWrite']);
 const VALID_TOOL_VISIBILITY = new Set(['model', 'app']);
 const BUILTIN_ENTRYPOINT_TYPES = new Set(['global', 'thread']);
-const REVERSE_DOMAIN_ENTRYPOINT_RE =
-  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\/[a-z0-9][a-z0-9._-]*$/i;
+const ENTRYPOINT_SUFFIX_RE = /^[a-z0-9][a-z0-9._-]*$/i;
+
+function isReverseDomainEntrypoint(value: string): boolean {
+  const slash = value.indexOf('/');
+  if (slash <= 0 || slash !== value.lastIndexOf('/')) return false;
+  const domainPart = value.slice(0, slash);
+  const namePart = value.slice(slash + 1);
+  if (!namePart || !ENTRYPOINT_SUFFIX_RE.test(namePart)) return false;
+  const labels = domainPart.split('.');
+  return labels.length >= 2 && labels.every((l) => DNS_LABEL_RE.test(l));
+}
 
 const CSP_ARRAY_FIELDS = new Set([
   'connectDomains',
@@ -441,7 +450,7 @@ export function validateToolEntrypoints(
       issues.push(`entrypoints[${i}].type must be a non-empty string`);
       continue;
     }
-    if (!BUILTIN_ENTRYPOINT_TYPES.has(typeVal) && !REVERSE_DOMAIN_ENTRYPOINT_RE.test(typeVal)) {
+    if (!BUILTIN_ENTRYPOINT_TYPES.has(typeVal) && !isReverseDomainEntrypoint(typeVal)) {
       issues.push(
         `entrypoints[${i}].type "${typeVal}" must be "global", "thread", or a reverse-domain identifier (e.g. "com.example/custom")`,
       );
@@ -717,6 +726,80 @@ function findScriptNavEscapes(code: string): { offset: number; length: number; s
   return matches.sort((a, b) => a.offset - b.offset);
 }
 
+/**
+ * Locate a top-level property name inside an object literal starting at
+ * `braceStart`, skipping strings and nested `{...}` / `[...]` / `(...)` blocks.
+ * Matches both `key: val`, `"key": val`, and ES6 shorthand `{ key }`.
+ */
+function findTopLevelObjectKey(
+  code: string,
+  braceStart: number,
+  targetKey: string,
+): { offset: number; length: number } | null {
+  if (code[braceStart] !== '{') return null;
+  let depth = 1;
+  let bracket = 0;
+  let paren = 0;
+  let expectKey = true;
+  let i = braceStart + 1;
+
+  while (i < code.length && depth > 0) {
+    const ch = code[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const start = i;
+      const quote = ch;
+      i++;
+      while (i < code.length) {
+        if (code[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (code[i] === quote) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      if (depth === 1 && bracket === 0 && paren === 0 && expectKey && quote !== '`') {
+        const inner = code.slice(start + 1, i - 1);
+        let j = i;
+        while (j < code.length && /\s/.test(code[j])) j++;
+        if (inner === targetKey && code[j] === ':') {
+          return { offset: start, length: i - start };
+        }
+        expectKey = false;
+      }
+      continue;
+    }
+    if (depth === 1 && bracket === 0 && paren === 0 && expectKey && /[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      while (i < code.length && /[\w$]/.test(code[i])) i++;
+      const ident = code.slice(start, i);
+      let j = i;
+      while (j < code.length && /\s/.test(code[j])) j++;
+      if (ident === targetKey && (code[j] === ':' || code[j] === ',' || code[j] === '}')) {
+        return { offset: start, length: ident.length };
+      }
+      expectKey = false;
+      continue;
+    }
+    if (ch === '{') depth++;
+    else if (ch === '}') depth--;
+    else if (ch === '[') bracket++;
+    else if (ch === ']') bracket = Math.max(0, bracket - 1);
+    else if (ch === '(') paren++;
+    else if (ch === ')') paren = Math.max(0, paren - 1);
+    else if (ch === ',' && depth === 1 && bracket === 0 && paren === 0) expectKey = true;
+    else if (depth === 1 && bracket === 0 && paren === 0) expectKey = false;
+    i++;
+  }
+  return null;
+}
+
 function findScriptDeprecatedCapDisplayModes(
   code: string,
 ): { offset: number; length: number; sink: string }[] {
@@ -739,39 +822,11 @@ function findScriptDeprecatedCapDisplayModes(
   const objRe = /\bappCapabilities\s*:\s*\{/g;
   while ((m = objRe.exec(code)) !== null) {
     const braceStart = m.index + m[0].length - 1;
-    let depth = 0;
-    let quote: "'" | '"' | '`' | null = null;
-    let braceEnd = -1;
-    for (let i = braceStart; i < code.length; i++) {
-      const ch = code[i];
-      if (quote) {
-        if (ch === '\\') {
-          i++;
-          continue;
-        }
-        if (ch === quote) quote = null;
-        continue;
-      }
-      if (ch === "'" || ch === '"' || ch === '`') quote = ch;
-      else if (ch === '{') depth++;
-      else if (ch === '}') {
-        depth--;
-        if (depth === 0) {
-          braceEnd = i;
-          break;
-        }
-      }
-    }
-    if (braceEnd !== -1) {
-      const body = code.slice(braceStart, braceEnd + 1);
-      const keyMatch = /(?:\bavailableDisplayModes\b|["']availableDisplayModes["'])\s*:/.exec(body);
-      if (keyMatch) {
-        add(braceStart + keyMatch.index, keyMatch[0].length, 'appCapabilities.availableDisplayModes');
-      }
-    }
+    const hit = findTopLevelObjectKey(code, braceStart, 'availableDisplayModes');
+    if (hit) add(hit.offset, hit.length, 'appCapabilities.availableDisplayModes');
   }
 
-  // Constructor: new App(info, { availableDisplayModes: ... })
+  // Constructor: new App(info, { availableDisplayModes })
   const ctorRe = /\bnew\s+(?:[A-Za-z_$][\w$]*\s*\.\s*)?App\s*\(/g;
   while ((m = ctorRe.exec(code)) !== null) {
     const openParen = m.index + m[0].length - 1;
@@ -780,7 +835,7 @@ function findScriptDeprecatedCapDisplayModes(
     const args = splitCallArgs(rawArgs);
     if (args.length < 2) continue;
     const secondArg = args[1];
-    if (/^\{\s*[\s\S]*?(?:\bavailableDisplayModes\b|["']availableDisplayModes["'])\s*:/.test(secondArg)) {
+    if (secondArg.startsWith('{') && findTopLevelObjectKey(secondArg, 0, 'availableDisplayModes')) {
       add(m.index, m[0].length, 'new App(info, { availableDisplayModes })');
     }
   }
