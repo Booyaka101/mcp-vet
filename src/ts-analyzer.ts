@@ -66,7 +66,24 @@ function unwrapExpr(node: Node): Node {
   return cur;
 }
 
-function extractStaticLiteral(node: Node | undefined, depth = 0): unknown {
+function unwrapParent(node: Node): Node | undefined {
+  let cur = node.getParent();
+  while (
+    cur &&
+    (cur.getKind() === SyntaxKind.ParenthesizedExpression ||
+      cur.getKind() === SyntaxKind.AsExpression ||
+      cur.getKind() === SyntaxKind.SatisfiesExpression)
+  ) {
+    cur = cur.getParent();
+  }
+  return cur;
+}
+
+function extractStaticLiteral(
+  node: Node | undefined,
+  depth = 0,
+  requireTypeOnSpread = false,
+): unknown {
   if (!node || depth > 8) return STATIC_UNRESOLVED;
   const cur = unwrapExpr(node);
   const k = cur.getKind();
@@ -88,7 +105,7 @@ function extractStaticLiteral(node: Node | undefined, depth = 0): unknown {
     const arr: unknown[] = [];
     for (const el of cur.asKind(SyntaxKind.ArrayLiteralExpression)!.getElements()) {
       if (el.getKind() === SyntaxKind.SpreadElement) return STATIC_UNRESOLVED;
-      const val = extractStaticLiteral(el, depth + 1);
+      const val = extractStaticLiteral(el, depth + 1, requireTypeOnSpread);
       if (val === STATIC_UNRESOLVED) return STATIC_UNRESOLVED;
       arr.push(val);
     }
@@ -102,17 +119,27 @@ function extractStaticLiteral(node: Node | undefined, depth = 0): unknown {
         hasSpread = true;
         continue;
       }
+      if (prop.getKind() === SyntaxKind.ShorthandPropertyAssignment) {
+        if (safePropName(prop) === 'type') return STATIC_UNRESOLVED;
+        continue;
+      }
       if (prop.getKind() !== SyntaxKind.PropertyAssignment) continue;
       const pName = safePropName(prop);
       if (!pName) continue;
-      const val = extractStaticLiteral(prop.asKind(SyntaxKind.PropertyAssignment)!.getInitializer(), depth + 1);
+      const val = extractStaticLiteral(
+        prop.asKind(SyntaxKind.PropertyAssignment)!.getInitializer(),
+        depth + 1,
+        requireTypeOnSpread,
+      );
       if (val === STATIC_UNRESOLVED) {
         if (pName === 'type') return STATIC_UNRESOLVED;
         continue;
       }
       out[pName] = val;
     }
-    if (hasSpread && !('type' in out) && Object.keys(out).length === 0) return STATIC_UNRESOLVED;
+    if (hasSpread && !('type' in out) && (requireTypeOnSpread || Object.keys(out).length === 0)) {
+      return STATIC_UNRESOLVED;
+    }
     return out;
   }
   return STATIC_UNRESOLVED;
@@ -120,9 +147,9 @@ function extractStaticLiteral(node: Node | undefined, depth = 0): unknown {
 
 function isToolUiObject(uiObj: Node, propMap: Map<string, Node>): boolean {
   // Check enclosing object containing `_meta` (grandparent of `ui: { ... }`)
-  const metaPa = uiObj.getParent();
-  const metaObj = metaPa?.getParent();
-  const ownerPa = metaObj?.getParent();
+  const metaPa = unwrapParent(uiObj);
+  const metaObj = metaPa?.getParent()?.asKind(SyntaxKind.ObjectLiteralExpression);
+  const ownerPa = metaObj ? unwrapParent(metaObj) : undefined;
   const ownerObj = ownerPa?.getParent()?.asKind(SyntaxKind.ObjectLiteralExpression);
   let ownerHasUriAndBody = false;
   let ownerHasInputSchema = false;
@@ -139,6 +166,9 @@ function isToolUiObject(uiObj: Node, propMap: Map<string, Node>): boolean {
   }
   if (ownerHasUriAndBody) return false;
   if (ownerHasInputSchema) return true;
+  if (metaObj?.getProperties().some((p) => safePropName(p) === 'ui/resourceUri')) {
+    return true;
+  }
   for (const k of APP_TOOL_META_SIBLINGS) {
     if (propMap.has(k)) return true;
   }
@@ -165,12 +195,13 @@ function isToolUiObject(uiObj: Node, propMap: Map<string, Node>): boolean {
 
 function stringLitValue(node: Node | undefined): string | undefined {
   if (!node) return undefined;
-  const k = node.getKind();
+  const cur = unwrapExpr(node);
+  const k = cur.getKind();
   if (k !== SyntaxKind.StringLiteral && k !== SyntaxKind.NoSubstitutionTemplateLiteral) {
     return undefined;
   }
   try {
-    return (node as any).getLiteralValue();
+    return (cur as any).getLiteralValue();
   } catch {
     return undefined;
   }
@@ -816,11 +847,7 @@ export function analyzeTs(absPath: string, text: string): Token[] {
           if (prop.getKind() !== SyntaxKind.PropertyAssignment && prop.getKind() !== SyntaxKind.ShorthandPropertyAssignment) {
             continue;
           }
-          const pName =
-            prop.getKind() === SyntaxKind.ShorthandPropertyAssignment
-              ? prop.asKind(SyntaxKind.ShorthandPropertyAssignment)!.getName()
-              : safePropName(prop);
-          if (pName === 'availableDisplayModes') {
+          if (safePropName(prop) === 'availableDisplayModes') {
             const { line, col } = posOf(prop);
             tokens.push({
               kind: 'name',
@@ -951,19 +978,9 @@ export function analyzeTs(absPath: string, text: string): Token[] {
           const init = pa.getInitializer()?.getText();
           benign = init === 'undefined' || init === 'null';
         }
-        let literalValue: string | undefined;
         const init = pa.getInitializer();
-        if (
-          init &&
-          (init.getKind() === SyntaxKind.StringLiteral ||
-            init.getKind() === SyntaxKind.NoSubstitutionTemplateLiteral)
-        ) {
-          try {
-            literalValue = (init as any).getLiteralValue();
-          } catch {
-            /* leave undefined */
-          }
-        }
+        const unwrappedInit = init ? unwrapExpr(init) : undefined;
+        const literalValue = stringLitValue(unwrappedInit);
         emitKey(pa.getNameNode(), name, benign, literalValue);
 
         // MCP Apps (@modelcontextprotocol/ext-apps) metadata tags
@@ -996,14 +1013,14 @@ export function analyzeTs(absPath: string, text: string): Token[] {
           (name === 'ui/resourceUri' ||
             ((name === 'resourceUri' || name === 'resource_uri') && (inUiAnc || name === 'resourceUri')))
         ) {
-          const { line, col } = posOf(init!);
+          const { line, col } = posOf(unwrappedInit!);
           tokens.push({ kind: 'string', value: literalValue, line, col, appKind: 'resource-uri', appField: name });
         } else if (
           APP_CSP_ARRAY_KEYS.has(name) &&
-          init?.getKind() === SyntaxKind.ArrayLiteralExpression &&
+          unwrappedInit?.getKind() === SyntaxKind.ArrayLiteralExpression &&
           (chain.includes('csp') || inUiAnc)
         ) {
-          for (const elem of init.asKind(SyntaxKind.ArrayLiteralExpression)!.getElements()) {
+          for (const elem of unwrappedInit.asKind(SyntaxKind.ArrayLiteralExpression)!.getElements()) {
             const elemVal = stringLitValue(elem);
             if (elemVal !== undefined) {
               const { line, col } = posOf(elem);
@@ -1015,12 +1032,12 @@ export function analyzeTs(absPath: string, text: string): Token[] {
           const hasUiSibling =
             parentObj?.getProperties().some((p) => APP_UI_SIBLINGS.has(safePropName(p) ?? '')) ?? false;
           if (chain.includes('ui') || chain.includes('io.modelcontextprotocol/ui') || hasUiSibling) {
-            const { line, col } = posOf(init!);
+            const { line, col } = posOf(unwrappedInit!);
             tokens.push({ kind: 'string', value: literalValue, line, col, appKind: 'domain', appField: 'domain' });
           }
         } else if ((name === 'mimeType' || name === 'mime_type') && literalValue !== undefined) {
           if (isInUiResourceContext(pa)) {
-            const { line, col } = posOf(init!);
+            const { line, col } = posOf(unwrappedInit!);
             tokens.push({ kind: 'string', value: literalValue, line, col, appKind: 'mime-type', appField: name });
           }
         }
@@ -1062,7 +1079,7 @@ export function analyzeTs(absPath: string, text: string): Token[] {
         }
 
         // Strict `_meta.ui` / `io.modelcontextprotocol/ui` / `uiMeta` object inspection
-        const parentPa = obj.getParent()?.asKind(SyntaxKind.PropertyAssignment);
+        const parentPa = unwrapParent(obj)?.asKind(SyntaxKind.PropertyAssignment);
         const parentKey = parentPa ? safePropName(parentPa) : undefined;
         if (parentKey && APP_UI_STRICT_ANCESTORS.has(parentKey)) {
           if (isToolUiObject(obj, propMap)) {
@@ -1163,7 +1180,7 @@ export function analyzeTs(absPath: string, text: string): Token[] {
                 }
               }
             }
-            const epVal = extractStaticLiteral(propInit(epNode));
+            const epVal = extractStaticLiteral(propInit(epNode), 0, true);
             const { line, col } = posOf(propNameNode(epNode));
             if (epVal !== STATIC_UNRESOLVED) {
               tokens.push({

@@ -75,7 +75,7 @@ _UI_URI_RE = re.compile(r"^ui://[^\s/]+(?:/[^\s]*)?$")
 _UNRESOLVED = object()
 
 
-def _extract_static_literal(node, depth=0):
+def _extract_static_literal(node, depth=0, require_type_on_spread=False):
     if node is None or depth > 8:
         return _UNRESOLVED
     if isinstance(node, ast.Constant):
@@ -87,7 +87,7 @@ def _extract_static_literal(node, depth=0):
         for el in node.elts:
             if isinstance(el, ast.Starred):
                 return _UNRESOLVED
-            val = _extract_static_literal(el, depth + 1)
+            val = _extract_static_literal(el, depth + 1, require_type_on_spread)
             if val is _UNRESOLVED:
                 return _UNRESOLVED
             arr.append(val)
@@ -101,13 +101,13 @@ def _extract_static_literal(node, depth=0):
                 continue
             if not (isinstance(k, ast.Constant) and isinstance(k.value, str)):
                 continue
-            val = _extract_static_literal(v, depth + 1)
+            val = _extract_static_literal(v, depth + 1, require_type_on_spread)
             if val is _UNRESOLVED:
                 if k.value == "type":
                     return _UNRESOLVED
                 continue
             out[k.value] = val
-        if has_spread and "type" not in out and not out:
+        if has_spread and "type" not in out and (require_type_on_spread or not out):
             return _UNRESOLVED
         return out
     return _UNRESOLVED
@@ -483,8 +483,28 @@ class Scanner:
                             owner_dict[ok.value] = ov
                 owner_has_uri_and_body = "uri" in owner_dict and ("text" in owner_dict or "blob" in owner_dict)
                 owner_has_input_schema = "inputSchema" in owner_dict or "input_schema" in owner_dict
-                is_tool_ui = not owner_has_uri_and_body and (
-                    owner_has_input_schema or any(tk in dict_keys for tk in APP_TOOL_META_SIBLINGS)
+                in_tool_call = False
+                in_resource_call = False
+                cur_anc = meta_parent
+                for _ in range(6):
+                    if cur_anc is None or isinstance(
+                        cur_anc, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+                    ):
+                        break
+                    if isinstance(cur_anc, ast.Call):
+                        cname = _func_name(cur_anc.func).lower()
+                        if cname in ("resource", "register_resource", "register_app_resource"):
+                            in_resource_call = True
+                            break
+                        if cname in ("tool", "register_tool", "register_app_tool"):
+                            in_tool_call = True
+                            break
+                    cur_anc = getattr(cur_anc, "parent", None)
+                is_tool_ui = not owner_has_uri_and_body and not in_resource_call and (
+                    owner_has_input_schema
+                    or "ui/resourceUri" in meta_dict
+                    or in_tool_call
+                    or any(tk in dict_keys for tk in APP_TOOL_META_SIBLINGS)
                 )
                 if is_tool_ui:
                     for dk, k_node in dict_key_nodes.items():
@@ -551,7 +571,7 @@ class Scanner:
                         has_valid_uri = bool(_UI_URI_RE.match(uri_val_node.value.strip()))
                     else:
                         has_valid_uri = True
-                    ep_val = _extract_static_literal(dict_keys["entrypoints"])
+                    ep_val = _extract_static_literal(dict_keys["entrypoints"], 0, True)
                     ep_node = dict_key_nodes["entrypoints"]
                     if ep_val is not _UNRESOLVED:
                         self.tokens.append({

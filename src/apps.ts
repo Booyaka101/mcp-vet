@@ -812,15 +812,15 @@ function findScriptDeprecatedCapDisplayModes(
     matches.push({ offset, length, sink });
   };
 
-  // Property read/write: appCapabilities.availableDisplayModes
-  const propRe = /\bappCapabilities\s*\.\s*availableDisplayModes\b/g;
+  // Property read/write: appCapabilities.availableDisplayModes (including optional chaining)
+  const propRe = /\bappCapabilities\s*\??\.\s*availableDisplayModes\b/g;
   let m: RegExpExecArray | null;
   while ((m = propRe.exec(code)) !== null) {
     add(m.index, m[0].length, 'appCapabilities.availableDisplayModes');
   }
 
   // Object literal: appCapabilities: { ... availableDisplayModes ... }
-  const objRe = /\bappCapabilities\s*:\s*\{/g;
+  const objRe = /(?:\bappCapabilities|['"]appCapabilities['"])\s*:\s*\{/g;
   while ((m = objRe.exec(code)) !== null) {
     const braceStart = m.index + m[0].length - 1;
     const hit = findTopLevelObjectKey(code, braceStart, 'availableDisplayModes');
