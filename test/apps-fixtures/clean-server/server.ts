@@ -12,11 +12,8 @@ registerAppTool(
     _meta: {
       ui: {
         resourceUri: 'ui://weather/widget.html',
-        csp: {
-          connectDomains: ['https://api.weather.gov', 'http://localhost:3000'],
-          resourceDomains: ['https://cdn.jsdelivr.net', 'https://*.example.com'],
-        },
-        domain: 'a1b2c3d4e5f60718293a4b5c6d7e8f90.claudemcpcontent.com',
+        visibility: ['model', 'app'],
+        entrypoints: [{ type: 'global' }, { type: 'thread' }, { type: 'com.example/sidebar' }],
       },
     },
   },
@@ -33,6 +30,19 @@ registerAppResource(
       {
         uri: 'ui://weather/widget.html',
         mimeType: 'text/html;profile=mcp-app',
+        _meta: {
+          ui: {
+            csp: {
+              connectDomains: ['https://api.weather.gov', 'http://localhost:3000'],
+              resourceDomains: ['https://cdn.jsdelivr.net', 'https://*.example.com'],
+            },
+            domain: 'a1b2c3d4e5f60718293a4b5c6d7e8f90.claudemcpcontent.com',
+            permissions: { camera: {}, clipboardWrite: {} },
+            availableDisplayModes: ['inline', 'fullscreen'],
+            preferredDisplayMode: 'inline',
+            prefersBorder: true,
+          },
+        },
         text: [
           '<!doctype html>',
           '<html>',

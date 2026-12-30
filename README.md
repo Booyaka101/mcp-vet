@@ -1145,21 +1145,28 @@ Existing plain SHA-256 `.mcp-vet-pins.json` lockfiles remain 100% backwards-comp
 </details>
 
 <details>
-<summary><strong>MCP Apps validation (MCP_APP_*, added in 0.18.0)</strong></summary>
+<summary><strong>MCP Apps validation (MCP_APP_*, added in 0.18.0, ext-apps v2.2.0 parity in 0.21.0)</strong></summary>
 
-`mcp-vet` validates MCP Apps (`@modelcontextprotocol/ext-apps`) deterministically with zero Chromium across both static source/HTML scans and live `mcp-vet probe` runs:
+`mcp-vet` validates MCP Apps (`@modelcontextprotocol/ext-apps` v2.2.0) deterministically with zero Chromium across static TS/JS/TSX, Python, and HTML scans plus live `mcp-vet probe` runs (stdio and Streamable HTTP):
 
 | Static ID | `probe` ID | Tier | Fires when |
 | --- | --- | --- | --- |
 | `MCP_APP_INVALID_RESOURCE_URI` | `app-invalid-resource-uri` | `BREAKING` / `ERROR` | `_meta.ui.resourceUri` (or `registerAppResource` URI) does not start with `ui://` (for example bare `https://` or relative paths, ext-apps#671) |
-| `MCP_APP_MISSING_MIME_PROFILE` | `app-missing-mime-profile` | `BREAKING` / `ERROR` | `ui://` resource registration or `resources/read` response omits `text/html;profile=mcp-app` (plain `text/html` fails to render) |
-| (probe only) | `app-missing-ui-extension` | `WARN` | Server exposes tools with `_meta.ui.resourceUri` but omits `capabilities.extensions['io.modelcontextprotocol/ui']` in `initialize` or `server/discover` |
+| `MCP_APP_MISSING_MIME_PROFILE` | `app-missing-mime-profile` | `BREAKING` / `ERROR` | `ui://` resource registration, `resources/list` entry, or `resources/read` response omits `text/html;profile=mcp-app` (plain `text/html` fails to render) |
+| (probe only) | `app-missing-ui-extension` | `WARN` | Server exposes UI tools (`resourceUri` or `entrypoints`) but omits `capabilities.extensions['io.modelcontextprotocol/ui']` in `initialize` or `server/discover` |
 | `MCP_APP_UNSAFE_CSP` | `app-unsafe-csp` | `BREAKING`/`ERROR` or `DEPRECATED`/`WARN` | `_meta.ui.csp` (`connectDomains`, `resourceDomains`, `frameDomains`, `baseUriDomains`) includes wildcards (`*`, `https://*`, error tier) or non-loopback `http://` origins (warn tier; loopback `localhost`/`127.0.0.0/8`/`[::1]` allowed) |
 | `MCP_APP_INVALID_DOMAIN` | `app-invalid-domain` | `BREAKING` / `ERROR` | `_meta.ui.domain` is not a bare hostname or `<sha256[:32]>.claudemcpcontent.com` sandbox origin (catches URL schemes, paths, trailing slashes, ports, and wildcards) |
 | `MCP_APP_FRAME_ANCESTORS` | `app-frame-ancestors` | `BREAKING` / `ERROR` | Served UI HTML includes `<meta http-equiv="Content-Security-Policy" content="...frame-ancestors...">`, blocking host iframe embedding |
 | `MCP_APP_FRAME_NAV_ESCAPE` | `app-frame-nav-escape` | `DEPRECATED` / `WARN` | MCP App HTML, inline `<script>`, or TSX view uses frame navigation escape sinks (`window.location =`, `location.href =`, `location.replace`, `location.assign`, or `history.pushState`/`replaceState` with non-`#` targets, GHSA-h9j8-vj8g-v3gg) |
+| `MCP_APP_TOOL_RESOURCE_META` | `app-tool-resource-meta` | `BREAKING` / `ERROR` | Resource-only `_meta.ui` keys (`csp`, `permissions`, `domain`, `prefersBorder`, `availableDisplayModes`, `preferredDisplayMode`) are declared on a tool instead of a `ui://` resource, where hosts ignore them |
+| `MCP_APP_INVALID_DISPLAY_MODE` | `app-invalid-display-mode` | `BREAKING` / `ERROR` | `_meta.ui.availableDisplayModes` or `_meta.ui.preferredDisplayMode` violates `McpUiDisplayMode` (`inline` \| `fullscreen` \| `pip`), is empty/non-array, or sets `preferredDisplayMode` outside sibling `availableDisplayModes` |
+| `MCP_APP_DEPRECATED_CAP_DISPLAY_MODES` | `app-deprecated-cap-display-modes` | `DEPRECATED` / `WARN` | View code uses deprecated `appCapabilities.availableDisplayModes` or `new App(info, { availableDisplayModes })` instead of resource `_meta.ui.availableDisplayModes` |
+| `MCP_APP_INVALID_PERMISSIONS` | `app-invalid-permissions` | `BREAKING` / `ERROR` | `_meta.ui.permissions` uses non-object values (such as `camera: true`), arrays, kebab-case `clipboard-write`, or keys outside `camera`, `microphone`, `geolocation`, `clipboardWrite` |
+| `MCP_APP_INVALID_VISIBILITY` | `app-invalid-visibility` | `BREAKING` / `ERROR` | Tool `_meta.ui.visibility` is non-array, empty, or contains values outside `model` and `app` |
+| `MCP_APP_DEPRECATED_FLAT_URI` | `app-deprecated-flat-uri` | `DEPRECATED` / `WARN` | Tool uses deprecated flat `_meta['ui/resourceUri']` instead of nested `_meta.ui.resourceUri` |
+| `MCP_APP_INVALID_ENTRYPOINT` | `app-invalid-entrypoint` | `BREAKING` / `ERROR` | Tool `_meta.ui.entrypoints` is non-array, empty, contains non-object entries or invalid bare `type` names outside `global`, `thread`, and reverse-domain custom types (e.g. `com.example/custom`), or omits a valid `ui://` `resourceUri` |
 
-Precision guards keep non-MCP projects clean: TS/JS/Python `_meta.ui` checks only run in MCP contexts (files importing `@modelcontextprotocol/*`, `mcp`, `fastmcp`, or declaring `ui://` / `io.modelcontextprotocol/ui`), and standalone `.html` files are scanned only when paired with `ui://` references, `ext-apps` usage, or explicit `--apps`. During `mcp-vet probe`, unique `ui://` URIs across `tools/list` are deduplicated before calling `resources/read`. Pass `--no-apps` (or set `"apps": false` in `.mcpvetrc.json`) to disable MCP App checks.
+Precision guards keep non-MCP projects clean: TS/JS/Python `_meta.ui` checks only run in MCP contexts (files importing `@modelcontextprotocol/*`, `mcp`, `fastmcp`, or declaring `ui://` / `io.modelcontextprotocol/ui`), and standalone `.html` files are scanned only when paired with `ui://` references, `ext-apps` usage, or explicit `--apps`. During `mcp-vet probe`, best-effort `resources/list` inspection (tolerating `-32601`) runs alongside deduplicated `resources/read` checks across `ui://` URIs. Pass `--no-apps` (or set `"apps": false` in `.mcpvetrc.json`) to disable MCP App checks.
 
 </details>
 

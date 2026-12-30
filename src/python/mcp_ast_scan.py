@@ -52,7 +52,65 @@ APP_CSP_KEYS = {
     "connect_domains", "resource_domains", "frame_domains", "base_uri_domains",
 }
 APP_UI_ANCESTORS = {"ui", "io.modelcontextprotocol/ui", "_meta", "meta"}
-APP_UI_SIBLINGS = {"resourceUri", "resource_uri", "csp", "prefersBorder", "ui/resourceUri"}
+APP_UI_STRICT_ANCESTORS = {"ui", "io.modelcontextprotocol/ui", "uiMeta"}
+APP_UI_SIBLINGS = {
+    "resourceUri", "resource_uri", "csp", "prefersBorder", "prefers_border",
+    "ui/resourceUri", "availableDisplayModes", "available_display_modes",
+    "preferredDisplayMode", "preferred_display_mode", "permissions",
+    "visibility", "entrypoints",
+}
+APP_TOOL_META_SIBLINGS = {"resourceUri", "resource_uri", "visibility", "entrypoints"}
+APP_RESOURCE_ONLY_KEYS = {
+    "csp": "csp",
+    "permissions": "permissions",
+    "domain": "domain",
+    "prefersBorder": "prefersBorder",
+    "prefers_border": "prefersBorder",
+    "availableDisplayModes": "availableDisplayModes",
+    "available_display_modes": "availableDisplayModes",
+    "preferredDisplayMode": "preferredDisplayMode",
+    "preferred_display_mode": "preferredDisplayMode",
+}
+_UI_URI_RE = re.compile(r"^ui://[^\s/]+(?:/[^\s]*)?$")
+_UNRESOLVED = object()
+
+
+def _extract_static_literal(node, depth=0):
+    if node is None or depth > 8:
+        return _UNRESOLVED
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, (str, int, float, bool)) or node.value is None:
+            return node.value
+        return _UNRESOLVED
+    if isinstance(node, (ast.List, ast.Tuple)):
+        arr = []
+        for el in node.elts:
+            if isinstance(el, ast.Starred):
+                return _UNRESOLVED
+            val = _extract_static_literal(el, depth + 1)
+            if val is _UNRESOLVED:
+                return _UNRESOLVED
+            arr.append(val)
+        return arr
+    if isinstance(node, ast.Dict):
+        out = {}
+        has_spread = False
+        for k, v in zip(node.keys, node.values):
+            if k is None:
+                has_spread = True
+                continue
+            if not (isinstance(k, ast.Constant) and isinstance(k.value, str)):
+                continue
+            val = _extract_static_literal(v, depth + 1)
+            if val is _UNRESOLVED:
+                if k.value == "type":
+                    return _UNRESOLVED
+                continue
+            out[k.value] = val
+        if has_spread and "type" not in out and not out:
+            return _UNRESOLVED
+        return out
+    return _UNRESOLVED
 
 
 def _func_mentions_caps(func):
@@ -388,9 +446,11 @@ class Scanner:
 
         if isinstance(node, ast.Dict):
             dict_keys = {}
+            dict_key_nodes = {}
             for k, v in zip(node.keys, node.values):
                 if isinstance(k, ast.Constant) and isinstance(k.value, str):
                     dict_keys[k.value] = v
+                    dict_key_nodes[k.value] = k
             has_ui_sibling = any(sk in dict_keys for sk in APP_UI_SIBLINGS)
             uri_node = dict_keys.get("uri")
             uri_str = uri_node.value if isinstance(uri_node, ast.Constant) and isinstance(uri_node.value, str) else None
@@ -401,6 +461,104 @@ class Scanner:
                     "kind": "key", "value": "uri", "line": uri_node.lineno,
                     "col": self._col(uri_node), "appKind": "mime-type", "appField": "missing-mimeType"
                 })
+
+            if key_path and key_path[-1] in APP_UI_STRICT_ANCESTORS:
+                meta_parent = getattr(node, "parent", None)
+                meta_dict = {}
+                if isinstance(meta_parent, ast.Dict):
+                    for mk, mv in zip(meta_parent.keys, meta_parent.values):
+                        if isinstance(mk, ast.Constant) and isinstance(mk.value, str):
+                            meta_dict[mk.value] = mv
+                owner_parent = getattr(meta_parent, "parent", None) if meta_parent is not None else None
+                owner_dict = {}
+                if isinstance(owner_parent, ast.Dict):
+                    for ok, ov in zip(owner_parent.keys, owner_parent.values):
+                        if isinstance(ok, ast.Constant) and isinstance(ok.value, str):
+                            owner_dict[ok.value] = ov
+                owner_has_uri_and_body = "uri" in owner_dict and ("text" in owner_dict or "blob" in owner_dict)
+                owner_has_input_schema = "inputSchema" in owner_dict or "input_schema" in owner_dict
+                is_tool_ui = not owner_has_uri_and_body and (
+                    owner_has_input_schema or any(tk in dict_keys for tk in APP_TOOL_META_SIBLINGS)
+                )
+                if is_tool_ui:
+                    for dk, k_node in dict_key_nodes.items():
+                        canonical = APP_RESOURCE_ONLY_KEYS.get(dk)
+                        if canonical:
+                            self.tokens.append({
+                                "kind": "key", "value": dk, "line": k_node.lineno,
+                                "col": self._col(k_node), "appKind": "tool-resource-meta",
+                                "appField": canonical,
+                            })
+
+                avail_key = "availableDisplayModes" if "availableDisplayModes" in dict_keys else (
+                    "available_display_modes" if "available_display_modes" in dict_keys else None
+                )
+                pref_key = "preferredDisplayMode" if "preferredDisplayMode" in dict_keys else (
+                    "preferred_display_mode" if "preferred_display_mode" in dict_keys else None
+                )
+                if avail_key or pref_key:
+                    avail_val = _extract_static_literal(dict_keys[avail_key]) if avail_key else _UNRESOLVED
+                    pref_val = _extract_static_literal(dict_keys[pref_key]) if pref_key else _UNRESOLVED
+                    has_avail = avail_val is not _UNRESOLVED
+                    has_pref = pref_val is not _UNRESOLVED
+                    if has_avail or has_pref:
+                        anchor_key = avail_key or pref_key
+                        anchor_node = dict_key_nodes[anchor_key]
+                        payload = {"hasAvailable": has_avail, "hasPreferred": has_pref}
+                        if has_avail:
+                            payload["availableDisplayModes"] = avail_val
+                        if has_pref:
+                            payload["preferredDisplayMode"] = pref_val
+                        self.tokens.append({
+                            "kind": "key", "value": anchor_key, "line": anchor_node.lineno,
+                            "col": self._col(anchor_node), "appKind": "display-modes",
+                            "appData": payload,
+                        })
+
+                if "permissions" in dict_keys:
+                    perm_val = _extract_static_literal(dict_keys["permissions"])
+                    if perm_val is not _UNRESOLVED:
+                        p_node = dict_key_nodes["permissions"]
+                        self.tokens.append({
+                            "kind": "key", "value": "permissions", "line": p_node.lineno,
+                            "col": self._col(p_node), "appKind": "permissions",
+                            "appData": perm_val,
+                        })
+
+                if "visibility" in dict_keys:
+                    vis_val = _extract_static_literal(dict_keys["visibility"])
+                    if vis_val is not _UNRESOLVED:
+                        v_node = dict_key_nodes["visibility"]
+                        self.tokens.append({
+                            "kind": "key", "value": "visibility", "line": v_node.lineno,
+                            "col": self._col(v_node), "appKind": "visibility",
+                            "appData": vis_val,
+                        })
+
+                if "entrypoints" in dict_keys:
+                    uri_val_node = dict_keys.get("resourceUri") or dict_keys.get("resource_uri")
+                    if uri_val_node is None:
+                        uri_val_node = meta_dict.get("ui/resourceUri")
+                    if uri_val_node is None:
+                        has_valid_uri = False
+                    elif isinstance(uri_val_node, ast.Constant) and isinstance(uri_val_node.value, str):
+                        has_valid_uri = bool(_UI_URI_RE.match(uri_val_node.value.strip()))
+                    else:
+                        has_valid_uri = True
+                    ep_val = _extract_static_literal(dict_keys["entrypoints"])
+                    ep_node = dict_key_nodes["entrypoints"]
+                    if ep_val is not _UNRESOLVED:
+                        self.tokens.append({
+                            "kind": "key", "value": "entrypoints", "line": ep_node.lineno,
+                            "col": self._col(ep_node), "appKind": "entrypoint",
+                            "appData": {"entrypoints": ep_val, "hasValidResourceUri": has_valid_uri},
+                        })
+                    elif not has_valid_uri:
+                        self.tokens.append({
+                            "kind": "key", "value": "entrypoints", "line": ep_node.lineno,
+                            "col": self._col(ep_node), "appKind": "entrypoint",
+                            "appData": {"skipValueCheck": True, "hasValidResourceUri": False},
+                        })
 
             for k, v in zip(node.keys, node.values):
                 if k is not None:
@@ -416,6 +574,13 @@ class Scanner:
                         if isinstance(v, ast.Constant) and v.value == "endpoint" and k.value == "event":
                             tok["sseEndpointEvent"] = True
                         self.tokens.append(tok)
+
+                        if k.value == "ui/resourceUri":
+                            self.tokens.append({
+                                "kind": "key", "value": "ui/resourceUri", "line": k.lineno,
+                                "col": self._col(k), "appKind": "flat-resource-uri",
+                                "appField": "ui/resourceUri",
+                            })
 
                         # MCP Apps metadata tags
                         if isinstance(v, ast.Constant) and isinstance(v.value, str):

@@ -2405,6 +2405,12 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
         targetLabel: label,
         tools,
         serverCapabilities,
+        listResources: () =>
+          conn!.request(
+            'resources/list',
+            opts.specVersion === '2026-07-28' ? { _meta: statelessMeta() } : {},
+            opts.timeoutMs,
+          ),
         readResource: (uri) =>
           conn!.request(
             'resources/read',

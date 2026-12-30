@@ -23,15 +23,145 @@ const APP_CSP_ARRAY_KEYS = new Set([
   'base_uri_domains',
 ]);
 const APP_UI_ANCESTORS = new Set(['ui', 'io.modelcontextprotocol/ui', '_meta', 'meta', 'uiMeta']);
-const APP_UI_SIBLINGS = new Set(['resourceUri', 'resource_uri', 'csp', 'prefersBorder', 'ui/resourceUri']);
+const APP_UI_STRICT_ANCESTORS = new Set(['ui', 'io.modelcontextprotocol/ui', 'uiMeta']);
+const APP_UI_SIBLINGS = new Set([
+  'resourceUri',
+  'resource_uri',
+  'csp',
+  'prefersBorder',
+  'prefers_border',
+  'ui/resourceUri',
+  'availableDisplayModes',
+  'available_display_modes',
+  'preferredDisplayMode',
+  'preferred_display_mode',
+  'permissions',
+  'visibility',
+  'entrypoints',
+]);
+const APP_TOOL_META_SIBLINGS = new Set(['resourceUri', 'resource_uri', 'visibility', 'entrypoints']);
+const APP_RESOURCE_ONLY_KEYS: Record<string, string> = {
+  csp: 'csp',
+  permissions: 'permissions',
+  domain: 'domain',
+  prefersBorder: 'prefersBorder',
+  prefers_border: 'prefersBorder',
+  availableDisplayModes: 'availableDisplayModes',
+  available_display_modes: 'availableDisplayModes',
+  preferredDisplayMode: 'preferredDisplayMode',
+  preferred_display_mode: 'preferredDisplayMode',
+};
+const STATIC_UNRESOLVED = Symbol('unresolved');
 const HTML_HINT_RE = /<(?:!doctype\s+html|html|head|meta|script|body)\b/i;
 
-function unwrapParens(node: Node): Node {
+function unwrapExpr(node: Node): Node {
   let cur = node;
-  while (cur.getKind() === SyntaxKind.ParenthesizedExpression) {
+  while (
+    cur.getKind() === SyntaxKind.ParenthesizedExpression ||
+    cur.getKind() === SyntaxKind.AsExpression ||
+    cur.getKind() === SyntaxKind.SatisfiesExpression
+  ) {
     cur = (cur as any).getExpression();
   }
   return cur;
+}
+
+function extractStaticLiteral(node: Node | undefined, depth = 0): unknown {
+  if (!node || depth > 8) return STATIC_UNRESOLVED;
+  const cur = unwrapExpr(node);
+  const k = cur.getKind();
+  if (k === SyntaxKind.StringLiteral || k === SyntaxKind.NoSubstitutionTemplateLiteral) {
+    try {
+      return (cur as any).getLiteralValue();
+    } catch {
+      return STATIC_UNRESOLVED;
+    }
+  }
+  if (k === SyntaxKind.NumericLiteral) {
+    const n = Number(cur.getText());
+    return Number.isFinite(n) ? n : STATIC_UNRESOLVED;
+  }
+  if (k === SyntaxKind.TrueKeyword) return true;
+  if (k === SyntaxKind.FalseKeyword) return false;
+  if (k === SyntaxKind.NullKeyword) return null;
+  if (k === SyntaxKind.ArrayLiteralExpression) {
+    const arr: unknown[] = [];
+    for (const el of cur.asKind(SyntaxKind.ArrayLiteralExpression)!.getElements()) {
+      if (el.getKind() === SyntaxKind.SpreadElement) return STATIC_UNRESOLVED;
+      const val = extractStaticLiteral(el, depth + 1);
+      if (val === STATIC_UNRESOLVED) return STATIC_UNRESOLVED;
+      arr.push(val);
+    }
+    return arr;
+  }
+  if (k === SyntaxKind.ObjectLiteralExpression) {
+    const out: Record<string, unknown> = {};
+    let hasSpread = false;
+    for (const prop of cur.asKind(SyntaxKind.ObjectLiteralExpression)!.getProperties()) {
+      if (prop.getKind() === SyntaxKind.SpreadAssignment) {
+        hasSpread = true;
+        continue;
+      }
+      if (prop.getKind() !== SyntaxKind.PropertyAssignment) continue;
+      const pName = safePropName(prop);
+      if (!pName) continue;
+      const val = extractStaticLiteral(prop.asKind(SyntaxKind.PropertyAssignment)!.getInitializer(), depth + 1);
+      if (val === STATIC_UNRESOLVED) {
+        if (pName === 'type') return STATIC_UNRESOLVED;
+        continue;
+      }
+      out[pName] = val;
+    }
+    if (hasSpread && !('type' in out) && Object.keys(out).length === 0) return STATIC_UNRESOLVED;
+    return out;
+  }
+  return STATIC_UNRESOLVED;
+}
+
+function isToolUiObject(uiObj: Node, propMap: Map<string, Node>): boolean {
+  // Check enclosing object containing `_meta` (grandparent of `ui: { ... }`)
+  const metaPa = uiObj.getParent();
+  const metaObj = metaPa?.getParent();
+  const ownerPa = metaObj?.getParent();
+  const ownerObj = ownerPa?.getParent()?.asKind(SyntaxKind.ObjectLiteralExpression);
+  let ownerHasUriAndBody = false;
+  let ownerHasInputSchema = false;
+  if (ownerObj) {
+    let hasUri = false;
+    let hasBody = false;
+    for (const p of ownerObj.getProperties()) {
+      if (p.getKind() !== SyntaxKind.PropertyAssignment) continue;
+      const pName = safePropName(p);
+      if (pName === 'uri') hasUri = true;
+      else if (pName === 'text' || pName === 'blob') hasBody = true;
+      else if (pName === 'inputSchema' || pName === 'input_schema') ownerHasInputSchema = true;
+    }
+    ownerHasUriAndBody = hasUri && hasBody;
+  }
+  if (ownerHasUriAndBody) return false;
+  if (ownerHasInputSchema) return true;
+  for (const k of APP_TOOL_META_SIBLINGS) {
+    if (propMap.has(k)) return true;
+  }
+  let depth = 0;
+  for (const anc of uiObj.getAncestors()) {
+    if (depth++ > 10) break;
+    const k = anc.getKind();
+    if (
+      k === SyntaxKind.ArrowFunction ||
+      k === SyntaxKind.FunctionExpression ||
+      k === SyntaxKind.FunctionDeclaration ||
+      k === SyntaxKind.MethodDeclaration
+    ) {
+      break;
+    }
+    if (k === SyntaxKind.CallExpression) {
+      const exprText = anc.asKind(SyntaxKind.CallExpression)!.getExpression().getText();
+      if (/(?:^|\.)(?:registerAppResource|registerResource)$/.test(exprText)) return false;
+      if (/(?:^|\.)(?:registerAppTool|registerTool)$/.test(exprText)) return true;
+    }
+  }
+  return false;
 }
 
 function stringLitValue(node: Node | undefined): string | undefined {
@@ -556,7 +686,7 @@ export function analyzeTs(absPath: string, text: string): Token[] {
           tokens.push({ kind: 'name', value: `${dottedCallee}(...)`, line, col, appKind: 'nav-escape', appField: method });
         } else if (/^(?:(?:window|self|globalThis)\.)?history\.(?:pushState|replaceState)$/.test(dottedCallee)) {
           if (args.length >= 3) {
-            const targetArg = unwrapParens(args[2]);
+            const targetArg = unwrapExpr(args[2]);
             const tk = targetArg.getKind();
             const lit = stringLitValue(targetArg);
             let safe = false;
@@ -653,6 +783,50 @@ export function analyzeTs(absPath: string, text: string): Token[] {
         if (from) {
           tokens.push({ kind: 'name', value: name, line, col, importName: true, importFrom: from });
         }
+        if (name === 'availableDisplayModes' && /(?:^|\.)appCapabilities$/.test(objectText)) {
+          tokens.push({
+            kind: 'name',
+            value: 'appCapabilities.availableDisplayModes',
+            line,
+            col,
+            appKind: 'deprecated-cap-display-modes',
+            appField: 'appCapabilities.availableDisplayModes',
+          });
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+
+    // Deprecated `new App(info, { availableDisplayModes })` in ext-apps v2.2.0
+    for (const ne of sf.getDescendantsOfKind(SyntaxKind.NewExpression)) {
+      try {
+        const exprText = ne.getExpression().getText();
+        if (!/(?:^|\.)App$/.test(exprText)) continue;
+        const args = ne.getArguments();
+        if (args.length < 2) continue;
+        const second = unwrapExpr(args[1]);
+        if (second.getKind() !== SyntaxKind.ObjectLiteralExpression) continue;
+        for (const prop of second.asKind(SyntaxKind.ObjectLiteralExpression)!.getProperties()) {
+          if (prop.getKind() !== SyntaxKind.PropertyAssignment && prop.getKind() !== SyntaxKind.ShorthandPropertyAssignment) {
+            continue;
+          }
+          const pName =
+            prop.getKind() === SyntaxKind.ShorthandPropertyAssignment
+              ? prop.asKind(SyntaxKind.ShorthandPropertyAssignment)!.getName()
+              : safePropName(prop);
+          if (pName === 'availableDisplayModes') {
+            const { line, col } = posOf(prop);
+            tokens.push({
+              kind: 'name',
+              value: 'availableDisplayModes',
+              line,
+              col,
+              appKind: 'deprecated-cap-display-modes',
+              appField: 'new App(info, { availableDisplayModes })',
+            });
+          }
+        }
       } catch {
         /* ignore */
       }
@@ -708,7 +882,7 @@ export function analyzeTs(absPath: string, text: string): Token[] {
     for (const bin of sf.getDescendantsOfKind(SyntaxKind.BinaryExpression)) {
       try {
         if (bin.getOperatorToken().getKind() !== SyntaxKind.EqualsToken) continue;
-        const left = unwrapParens(bin.getLeft());
+        const left = unwrapExpr(bin.getLeft());
         if (left.getKind() === SyntaxKind.PropertyAccessExpression) {
           const lhsText = left.getText().replace(/\s+/g, '');
           if (
@@ -790,6 +964,28 @@ export function analyzeTs(absPath: string, text: string): Token[] {
         // MCP Apps (@modelcontextprotocol/ext-apps) metadata tags
         const chain = getPropKeyChain(pa);
         const inUiAnc = chain.some((k) => APP_UI_ANCESTORS.has(k));
+        if (name === 'ui/resourceUri') {
+          const keyPos = posOf(pa.getNameNode());
+          tokens.push({
+            kind: 'key',
+            value: 'ui/resourceUri',
+            line: keyPos.line,
+            col: keyPos.col,
+            appKind: 'flat-resource-uri',
+            appField: 'ui/resourceUri',
+          });
+        }
+        if (name === 'availableDisplayModes' && chain.includes('appCapabilities')) {
+          const keyPos = posOf(pa.getNameNode());
+          tokens.push({
+            kind: 'key',
+            value: 'availableDisplayModes',
+            line: keyPos.line,
+            col: keyPos.col,
+            appKind: 'deprecated-cap-display-modes',
+            appField: 'appCapabilities.availableDisplayModes',
+          });
+        }
         if (
           literalValue !== undefined &&
           (name === 'ui/resourceUri' ||
@@ -830,13 +1026,16 @@ export function analyzeTs(absPath: string, text: string): Token[] {
     for (const obj of sf.getDescendantsOfKind(SyntaxKind.ObjectLiteralExpression)) {
       try {
         const props = obj.getProperties();
-        if (props.some((p) => p.getKind() === SyntaxKind.SpreadAssignment)) continue;
+        const hasSpread = props.some((p) => p.getKind() === SyntaxKind.SpreadAssignment);
+        const propMap = new Map<string, Node>();
         let uiUriNode: Node | undefined;
         let hasBody = false;
         let hasMime = false;
         for (const p of props) {
           if (p.getKind() !== SyntaxKind.PropertyAssignment) continue;
           const pName = safePropName(p);
+          if (!pName) continue;
+          propMap.set(pName, p);
           if (pName === 'uri') {
             const v = stringLitValue(p.asKind(SyntaxKind.PropertyAssignment)!.getInitializer());
             if (v && v.startsWith('ui://')) uiUriNode = p;
@@ -846,9 +1045,137 @@ export function analyzeTs(absPath: string, text: string): Token[] {
             hasMime = true;
           }
         }
-        if (uiUriNode && hasBody && !hasMime) {
+        if (!hasSpread && uiUriNode && hasBody && !hasMime) {
           const { line, col } = posOf(uiUriNode);
           tokens.push({ kind: 'key', value: 'uri', line, col, appKind: 'mime-type', appField: 'missing-mimeType' });
+        }
+
+        // Strict `_meta.ui` / `io.modelcontextprotocol/ui` / `uiMeta` object inspection
+        const parentPa = obj.getParent()?.asKind(SyntaxKind.PropertyAssignment);
+        const parentKey = parentPa ? safePropName(parentPa) : undefined;
+        if (parentKey && APP_UI_STRICT_ANCESTORS.has(parentKey)) {
+          if (isToolUiObject(obj, propMap)) {
+            for (const [pName, pNode] of propMap.entries()) {
+              const canonical = APP_RESOURCE_ONLY_KEYS[pName];
+              if (!canonical) continue;
+              const { line, col } = posOf(pNode.asKind(SyntaxKind.PropertyAssignment)!.getNameNode());
+              tokens.push({
+                kind: 'key',
+                value: pName,
+                line,
+                col,
+                appKind: 'tool-resource-meta',
+                appField: canonical,
+              });
+            }
+          }
+
+          const availNode = propMap.get('availableDisplayModes') ?? propMap.get('available_display_modes');
+          const prefNode = propMap.get('preferredDisplayMode') ?? propMap.get('preferred_display_mode');
+          if (availNode || prefNode) {
+            const availVal = availNode
+              ? extractStaticLiteral(availNode.asKind(SyntaxKind.PropertyAssignment)!.getInitializer())
+              : STATIC_UNRESOLVED;
+            const prefVal = prefNode
+              ? extractStaticLiteral(prefNode.asKind(SyntaxKind.PropertyAssignment)!.getInitializer())
+              : STATIC_UNRESOLVED;
+            const hasAvail = availVal !== STATIC_UNRESOLVED;
+            const hasPref = prefVal !== STATIC_UNRESOLVED;
+            if (hasAvail || hasPref) {
+              const anchor = availNode ?? prefNode!;
+              const { line, col } = posOf(anchor.asKind(SyntaxKind.PropertyAssignment)!.getNameNode());
+              tokens.push({
+                kind: 'key',
+                value: safePropName(anchor) ?? 'availableDisplayModes',
+                line,
+                col,
+                appKind: 'display-modes',
+                appData: {
+                  hasAvailable: hasAvail,
+                  ...(hasAvail ? { availableDisplayModes: availVal } : {}),
+                  hasPreferred: hasPref,
+                  ...(hasPref ? { preferredDisplayMode: prefVal } : {}),
+                },
+              });
+            }
+          }
+
+          const permNode = propMap.get('permissions');
+          if (permNode) {
+            const permVal = extractStaticLiteral(permNode.asKind(SyntaxKind.PropertyAssignment)!.getInitializer());
+            if (permVal !== STATIC_UNRESOLVED) {
+              const { line, col } = posOf(permNode.asKind(SyntaxKind.PropertyAssignment)!.getNameNode());
+              tokens.push({
+                kind: 'key',
+                value: 'permissions',
+                line,
+                col,
+                appKind: 'permissions',
+                appData: permVal,
+              });
+            }
+          }
+
+          const visNode = propMap.get('visibility');
+          if (visNode) {
+            const visVal = extractStaticLiteral(visNode.asKind(SyntaxKind.PropertyAssignment)!.getInitializer());
+            if (visVal !== STATIC_UNRESOLVED) {
+              const { line, col } = posOf(visNode.asKind(SyntaxKind.PropertyAssignment)!.getNameNode());
+              tokens.push({
+                kind: 'key',
+                value: 'visibility',
+                line,
+                col,
+                appKind: 'visibility',
+                appData: visVal,
+              });
+            }
+          }
+
+          const epNode = propMap.get('entrypoints');
+          if (epNode) {
+            const uriProp = propMap.get('resourceUri') ?? propMap.get('resource_uri');
+            let hasValidResourceUri = false;
+            if (uriProp) {
+              const uriInit = uriProp.asKind(SyntaxKind.PropertyAssignment)!.getInitializer();
+              const uriLit = stringLitValue(uriInit);
+              hasValidResourceUri =
+                uriLit !== undefined ? /^ui:\/\/[^\s/]+(?:\/[^\s]*)?$/.test(uriLit.trim()) : true;
+            } else {
+              // Check sibling flat `_meta['ui/resourceUri']`
+              const metaObj = parentPa?.getParent()?.asKind(SyntaxKind.ObjectLiteralExpression);
+              if (metaObj) {
+                for (const mp of metaObj.getProperties()) {
+                  if (mp.getKind() === SyntaxKind.PropertyAssignment && safePropName(mp) === 'ui/resourceUri') {
+                    const flatLit = stringLitValue(mp.asKind(SyntaxKind.PropertyAssignment)!.getInitializer());
+                    hasValidResourceUri =
+                      flatLit !== undefined ? /^ui:\/\/[^\s/]+(?:\/[^\s]*)?$/.test(flatLit.trim()) : true;
+                  }
+                }
+              }
+            }
+            const epVal = extractStaticLiteral(epNode.asKind(SyntaxKind.PropertyAssignment)!.getInitializer());
+            const { line, col } = posOf(epNode.asKind(SyntaxKind.PropertyAssignment)!.getNameNode());
+            if (epVal !== STATIC_UNRESOLVED) {
+              tokens.push({
+                kind: 'key',
+                value: 'entrypoints',
+                line,
+                col,
+                appKind: 'entrypoint',
+                appData: { entrypoints: epVal, hasValidResourceUri },
+              });
+            } else if (!hasValidResourceUri) {
+              tokens.push({
+                kind: 'key',
+                value: 'entrypoints',
+                line,
+                col,
+                appKind: 'entrypoint',
+                appData: { skipValueCheck: true, hasValidResourceUri: false },
+              });
+            }
+          }
         }
       } catch {
         /* ignore */

@@ -31,6 +31,7 @@ import {
   PY_SDK_RELEASES_URL,
   TS_SDK_MIGRATION_URL,
   EXT_APPS_SPEC_URL,
+  EXT_APPS_V220_URL,
   GHSA_H9J8_URL,
   AUTH_SPEC_URL,
   AUTH_DISCOVERY_SPEC_URL,
@@ -680,6 +681,72 @@ export const RUNTIME_RULES: Record<RuntimeRuleId, RuntimeRuleMeta> = {
       "await app.openLink({ url: 'https://example.com' });",
     ].join('\n'),
     docUrl: GHSA_H9J8_URL,
+  },
+  'app-tool-resource-meta': {
+    id: 'app-tool-resource-meta',
+    label: 'resource-only _meta.ui metadata placed on tool instead of ui:// resource',
+    severity: 'ERROR',
+    explanation:
+      'McpUiToolMeta types csp?: never and permissions?: never because hosts read resource metadata (csp, permissions, domain, prefersBorder, availableDisplayModes, preferredDisplayMode) from the ui:// resource in resources/read (with resources/list fallback) and silently ignore it on tools.',
+    after:
+      'Move csp, permissions, domain, prefersBorder, availableDisplayModes, and preferredDisplayMode onto the ui:// resource _meta.ui in registerAppResource / resources/read.',
+    docUrl: EXT_APPS_V220_URL,
+  },
+  'app-invalid-display-mode': {
+    id: 'app-invalid-display-mode',
+    label: 'invalid MCP App display mode in _meta.ui',
+    severity: 'ERROR',
+    explanation:
+      'ext-apps v2.2.0 requires _meta.ui.availableDisplayModes to be a non-empty array of McpUiDisplayMode ("inline" | "fullscreen" | "pip") and _meta.ui.preferredDisplayMode to be a valid mode present in sibling availableDisplayModes when declared.',
+    after: '_meta: { ui: { availableDisplayModes: ["inline", "fullscreen"], preferredDisplayMode: "fullscreen" } }',
+    docUrl: EXT_APPS_V220_URL,
+  },
+  'app-deprecated-cap-display-modes': {
+    id: 'app-deprecated-cap-display-modes',
+    label: 'deprecated appCapabilities.availableDisplayModes in MCP App view',
+    severity: 'WARN',
+    explanation:
+      'ext-apps v2.2.0 deprecated declaring availableDisplayModes via appCapabilities or new App(info, { availableDisplayModes }) in favor of resource-level _meta.ui.availableDisplayModes so hosts know supported modes before rendering.',
+    after:
+      'Declare _meta: { ui: { availableDisplayModes: ["inline", "fullscreen"] } } on the ui:// resource instead of appCapabilities.availableDisplayModes.',
+    docUrl: EXT_APPS_V220_URL,
+  },
+  'app-invalid-permissions': {
+    id: 'app-invalid-permissions',
+    label: 'invalid _meta.ui.permissions shape on MCP App resource',
+    severity: 'ERROR',
+    explanation:
+      'McpUiResourcePermissions accepts only camelCase keys camera, microphone, geolocation, and clipboardWrite mapped to plain objects {}, not booleans (e.g. camera: true), arrays, kebab-case "clipboard-write", or unknown keys.',
+    after: '_meta: { ui: { permissions: { camera: {}, clipboardWrite: {} } } }',
+    docUrl: EXT_APPS_SPEC_URL,
+  },
+  'app-invalid-visibility': {
+    id: 'app-invalid-visibility',
+    label: 'invalid tool _meta.ui.visibility scope',
+    severity: 'ERROR',
+    explanation:
+      'McpUiToolMeta.visibility must be a non-empty array of McpUiToolVisibility ("model" | "app"). Non-arrays, empty arrays, or unknown scopes fail host visibility filtering.',
+    after: '_meta: { ui: { resourceUri: "ui://my-app/view.html", visibility: ["model", "app"] } }',
+    docUrl: EXT_APPS_SPEC_URL,
+  },
+  'app-deprecated-flat-uri': {
+    id: 'app-deprecated-flat-uri',
+    label: 'deprecated flat _meta["ui/resourceUri"] key',
+    severity: 'WARN',
+    explanation:
+      '@modelcontextprotocol/ext-apps deprecated the flat _meta["ui/resourceUri"] metadata key in favor of nested _meta.ui.resourceUri.',
+    after: '_meta: { ui: { resourceUri: "ui://my-app/view.html" } }',
+    docUrl: EXT_APPS_SPEC_URL,
+  },
+  'app-invalid-entrypoint': {
+    id: 'app-invalid-entrypoint',
+    label: 'invalid v2.2.0 tool _meta.ui.entrypoints declaration',
+    severity: 'ERROR',
+    explanation:
+      'ext-apps v2.2.0 tool _meta.ui.entrypoints must be a non-empty array of McpUiEntrypoint objects ({ type: "global" | "thread" | "<reverse-domain>/<name>" }) on a tool that also declares a ui:// resourceUri.',
+    after:
+      '_meta: { ui: { resourceUri: "ui://my-app/view.html", entrypoints: [{ type: "global" }, { type: "thread" }] } }',
+    docUrl: EXT_APPS_V220_URL,
   },
 
   // --- stateful negative-space protocol & readOnlyHint schema-boundary wire fuzzer ---
@@ -1674,6 +1741,72 @@ export const APP_RULES: Record<AppRuleId, AppRuleMeta> = {
       "await app.openLink({ url: 'https://example.com' });",
     ].join('\n'),
     docUrl: GHSA_H9J8_URL,
+  },
+  MCP_APP_TOOL_RESOURCE_META: {
+    id: 'MCP_APP_TOOL_RESOURCE_META',
+    label: 'resource-only _meta.ui metadata placed on tool instead of ui:// resource',
+    severity: 'BREAKING',
+    explanation:
+      'McpUiToolMeta types csp?: never and permissions?: never because hosts read resource metadata (csp, permissions, domain, prefersBorder, availableDisplayModes, preferredDisplayMode) from the ui:// resource and silently ignore it on tools.',
+    after:
+      'Move csp, permissions, domain, prefersBorder, availableDisplayModes, and preferredDisplayMode onto the ui:// resource _meta.ui in registerAppResource / resources/read.',
+    docUrl: EXT_APPS_V220_URL,
+  },
+  MCP_APP_INVALID_DISPLAY_MODE: {
+    id: 'MCP_APP_INVALID_DISPLAY_MODE',
+    label: 'invalid MCP App display mode in _meta.ui',
+    severity: 'BREAKING',
+    explanation:
+      'ext-apps v2.2.0 requires _meta.ui.availableDisplayModes to be a non-empty array of McpUiDisplayMode ("inline" | "fullscreen" | "pip") and _meta.ui.preferredDisplayMode to be a valid mode present in sibling availableDisplayModes when declared.',
+    after: '_meta: { ui: { availableDisplayModes: ["inline", "fullscreen"], preferredDisplayMode: "fullscreen" } }',
+    docUrl: EXT_APPS_V220_URL,
+  },
+  MCP_APP_DEPRECATED_CAP_DISPLAY_MODES: {
+    id: 'MCP_APP_DEPRECATED_CAP_DISPLAY_MODES',
+    label: 'deprecated appCapabilities.availableDisplayModes in MCP App view',
+    severity: 'DEPRECATED',
+    explanation:
+      'ext-apps v2.2.0 deprecated declaring availableDisplayModes via appCapabilities or new App(info, { availableDisplayModes }) in favor of resource-level _meta.ui.availableDisplayModes so hosts know supported modes before rendering.',
+    after:
+      'Declare _meta: { ui: { availableDisplayModes: ["inline", "fullscreen"] } } on the ui:// resource instead of appCapabilities.availableDisplayModes.',
+    docUrl: EXT_APPS_V220_URL,
+  },
+  MCP_APP_INVALID_PERMISSIONS: {
+    id: 'MCP_APP_INVALID_PERMISSIONS',
+    label: 'invalid _meta.ui.permissions shape on MCP App resource',
+    severity: 'BREAKING',
+    explanation:
+      'McpUiResourcePermissions accepts only camelCase keys camera, microphone, geolocation, and clipboardWrite mapped to plain objects {}, not booleans (e.g. camera: true), arrays, kebab-case "clipboard-write", or unknown keys.',
+    after: '_meta: { ui: { permissions: { camera: {}, clipboardWrite: {} } } }',
+    docUrl: EXT_APPS_SPEC_URL,
+  },
+  MCP_APP_INVALID_VISIBILITY: {
+    id: 'MCP_APP_INVALID_VISIBILITY',
+    label: 'invalid tool _meta.ui.visibility scope',
+    severity: 'BREAKING',
+    explanation:
+      'McpUiToolMeta.visibility must be a non-empty array of McpUiToolVisibility ("model" | "app"). Non-arrays, empty arrays, or unknown scopes fail host visibility filtering.',
+    after: '_meta: { ui: { resourceUri: "ui://my-app/view.html", visibility: ["model", "app"] } }',
+    docUrl: EXT_APPS_SPEC_URL,
+  },
+  MCP_APP_DEPRECATED_FLAT_URI: {
+    id: 'MCP_APP_DEPRECATED_FLAT_URI',
+    label: 'deprecated flat _meta["ui/resourceUri"] key',
+    severity: 'DEPRECATED',
+    explanation:
+      '@modelcontextprotocol/ext-apps deprecated the flat _meta["ui/resourceUri"] metadata key in favor of nested _meta.ui.resourceUri.',
+    after: '_meta: { ui: { resourceUri: "ui://my-app/view.html" } }',
+    docUrl: EXT_APPS_SPEC_URL,
+  },
+  MCP_APP_INVALID_ENTRYPOINT: {
+    id: 'MCP_APP_INVALID_ENTRYPOINT',
+    label: 'invalid v2.2.0 tool _meta.ui.entrypoints declaration',
+    severity: 'BREAKING',
+    explanation:
+      'ext-apps v2.2.0 tool _meta.ui.entrypoints must be a non-empty array of McpUiEntrypoint objects ({ type: "global" | "thread" | "<reverse-domain>/<name>" }) on a tool that also declares a ui:// resourceUri.',
+    after:
+      '_meta: { ui: { resourceUri: "ui://my-app/view.html", entrypoints: [{ type: "global" }, { type: "thread" }] } }',
+    docUrl: EXT_APPS_V220_URL,
   },
 };
 
