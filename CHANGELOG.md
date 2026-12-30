@@ -4,6 +4,18 @@ All notable changes to `mcp-vet` are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.2] - 2026-12-30
+
+### Fixed
+
+- Unquote string-literal and static computed object property names (`'ui/resourceUri'`, `['ui/resourceUri']`, `'io.modelcontextprotocol/ui'`, `'clipboard-write'`) in `safePropName` (`src/ts-analyzer.ts`) and ignore dynamic computed keys (`[RESOURCE_URI_META_KEY]`, `[MY_PERM]`) instead of treating their bracketed text as literal key names.
+- Preserve and validate deprecated flat `_meta["ui/resourceUri"]` separately from nested `_meta.ui.resourceUri` in `extractUiMeta`, `inspectProbeApps`, and static `applyAppRules` (`src/apps.ts`), so tools carrying both keys during migration report the exact flat key name/value and still fail `app-invalid-resource-uri` if the flat URI is malformed.
+- Handle ES6 shorthand properties, object spreads, dynamic keys, and `as const` / `satisfies` / non-null type assertions in TypeScript MCP Apps AST extraction (`src/ts-analyzer.ts`) and dict unpacking (`**base`), dynamic dict keys, plus `@mcp.tool(meta=...)` / sibling flat `ui/resourceUri` placement checks in Python (`src/python/mcp_ast_scan.py`): avoids false-positive `MCP_APP_INVALID_ENTRYPOINT`, `MCP_APP_INVALID_PERMISSIONS`, and `MCP_APP_MISSING_MIME_PROFILE` on shorthand/spread/computed-key objects (including `[{ ...baseEp, title }]`, `[{ type }]`, `[RESOURCE_URI_META_KEY]`, and `{ [MY_PERM]: {} }`) while catching `as const` / `satisfies` metadata, shorthand misplaced tool metadata (`{ resourceUri, csp }`), and `{ appCapabilities: { availableDisplayModes } }`.
+- Match optional chaining (`appCapabilities?.availableDisplayModes`) and quoted `'appCapabilities'` keys inside HTML inline `<script>` blocks (`src/apps.ts`).
+- Join multiple validation issues per static `_meta.ui` property (`display-modes`, `permissions`, `visibility`, `entrypoints`) in `applyAppRules` (`src/apps.ts`) instead of silently dropping secondary issues on the same `(line, col, rule)` deduplication key.
+- Format `null` as `got null` (instead of `got object`) in `validateDisplayModes` (`src/apps.ts`) to match the other v2.2.0 validators.
+- Updated `README.md` Detection Rules table (`13 (+1 probe)` `MCP_APP_*` rules) and Programmatic API export list to match the `0.21.0` ext-apps v2.2.0 API surface.
+
 ## [0.21.1] - 2026-12-30
 
 ### Fixed

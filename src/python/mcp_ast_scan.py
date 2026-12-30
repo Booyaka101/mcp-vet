@@ -75,7 +75,7 @@ _UI_URI_RE = re.compile(r"^ui://[^\s/]+(?:/[^\s]*)?$")
 _UNRESOLVED = object()
 
 
-def _extract_static_literal(node, depth=0):
+def _extract_static_literal(node, depth=0, require_type_on_spread=False):
     if node is None or depth > 8:
         return _UNRESOLVED
     if isinstance(node, ast.Constant):
@@ -87,27 +87,25 @@ def _extract_static_literal(node, depth=0):
         for el in node.elts:
             if isinstance(el, ast.Starred):
                 return _UNRESOLVED
-            val = _extract_static_literal(el, depth + 1)
+            val = _extract_static_literal(el, depth + 1, require_type_on_spread)
             if val is _UNRESOLVED:
                 return _UNRESOLVED
             arr.append(val)
         return arr
     if isinstance(node, ast.Dict):
         out = {}
-        has_spread = False
+        has_dynamic = False
         for k, v in zip(node.keys, node.values):
-            if k is None:
-                has_spread = True
+            if k is None or not (isinstance(k, ast.Constant) and isinstance(k.value, str)):
+                has_dynamic = True
                 continue
-            if not (isinstance(k, ast.Constant) and isinstance(k.value, str)):
-                continue
-            val = _extract_static_literal(v, depth + 1)
+            val = _extract_static_literal(v, depth + 1, require_type_on_spread)
             if val is _UNRESOLVED:
                 if k.value == "type":
                     return _UNRESOLVED
                 continue
             out[k.value] = val
-        if has_spread and "type" not in out and not out:
+        if has_dynamic and "type" not in out and (require_type_on_spread or not out):
             return _UNRESOLVED
         return out
     return _UNRESOLVED
@@ -447,16 +445,19 @@ class Scanner:
         if isinstance(node, ast.Dict):
             dict_keys = {}
             dict_key_nodes = {}
+            has_dynamic_key = False
             for k, v in zip(node.keys, node.values):
                 if isinstance(k, ast.Constant) and isinstance(k.value, str):
                     dict_keys[k.value] = v
                     dict_key_nodes[k.value] = k
+                else:
+                    has_dynamic_key = True
             has_ui_sibling = any(sk in dict_keys for sk in APP_UI_SIBLINGS)
             uri_node = dict_keys.get("uri")
             uri_str = uri_node.value if isinstance(uri_node, ast.Constant) and isinstance(uri_node.value, str) else None
             in_ui_dict = bool(APP_UI_ANCESTORS.intersection(key_path)) or has_ui_sibling
 
-            if uri_str and uri_str.startswith("ui://") and ("text" in dict_keys or "blob" in dict_keys) and "mimeType" not in dict_keys and "mime_type" not in dict_keys:
+            if not has_dynamic_key and uri_str and uri_str.startswith("ui://") and ("text" in dict_keys or "blob" in dict_keys) and "mimeType" not in dict_keys and "mime_type" not in dict_keys:
                 self.tokens.append({
                     "kind": "key", "value": "uri", "line": uri_node.lineno,
                     "col": self._col(uri_node), "appKind": "mime-type", "appField": "missing-mimeType"
@@ -465,10 +466,13 @@ class Scanner:
             if key_path and key_path[-1] in APP_UI_STRICT_ANCESTORS:
                 meta_parent = getattr(node, "parent", None)
                 meta_dict = {}
+                meta_has_dynamic = False
                 if isinstance(meta_parent, ast.Dict):
                     for mk, mv in zip(meta_parent.keys, meta_parent.values):
                         if isinstance(mk, ast.Constant) and isinstance(mk.value, str):
                             meta_dict[mk.value] = mv
+                        else:
+                            meta_has_dynamic = True
                 owner_parent = getattr(meta_parent, "parent", None) if meta_parent is not None else None
                 owner_dict = {}
                 if isinstance(owner_parent, ast.Dict):
@@ -477,8 +481,28 @@ class Scanner:
                             owner_dict[ok.value] = ov
                 owner_has_uri_and_body = "uri" in owner_dict and ("text" in owner_dict or "blob" in owner_dict)
                 owner_has_input_schema = "inputSchema" in owner_dict or "input_schema" in owner_dict
-                is_tool_ui = not owner_has_uri_and_body and (
-                    owner_has_input_schema or any(tk in dict_keys for tk in APP_TOOL_META_SIBLINGS)
+                in_tool_call = False
+                in_resource_call = False
+                cur_anc = meta_parent
+                for _ in range(6):
+                    if cur_anc is None or isinstance(
+                        cur_anc, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+                    ):
+                        break
+                    if isinstance(cur_anc, ast.Call):
+                        cname = _func_name(cur_anc.func).lower()
+                        if cname in ("resource", "register_resource", "register_app_resource"):
+                            in_resource_call = True
+                            break
+                        if cname in ("tool", "register_tool", "register_app_tool"):
+                            in_tool_call = True
+                            break
+                    cur_anc = getattr(cur_anc, "parent", None)
+                is_tool_ui = not owner_has_uri_and_body and not in_resource_call and (
+                    owner_has_input_schema
+                    or "ui/resourceUri" in meta_dict
+                    or in_tool_call
+                    or any(tk in dict_keys for tk in APP_TOOL_META_SIBLINGS)
                 )
                 if is_tool_ui:
                     for dk, k_node in dict_key_nodes.items():
@@ -540,12 +564,12 @@ class Scanner:
                     if uri_val_node is None:
                         uri_val_node = meta_dict.get("ui/resourceUri")
                     if uri_val_node is None:
-                        has_valid_uri = False
+                        has_valid_uri = has_dynamic_key or meta_has_dynamic
                     elif isinstance(uri_val_node, ast.Constant) and isinstance(uri_val_node.value, str):
                         has_valid_uri = bool(_UI_URI_RE.match(uri_val_node.value.strip()))
                     else:
                         has_valid_uri = True
-                    ep_val = _extract_static_literal(dict_keys["entrypoints"])
+                    ep_val = _extract_static_literal(dict_keys["entrypoints"], 0, True)
                     ep_node = dict_key_nodes["entrypoints"]
                     if ep_val is not _UNRESOLVED:
                         self.tokens.append({
