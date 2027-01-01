@@ -1513,6 +1513,10 @@ test('audit discovers Codex TOML, VS Code Insiders JSONC, Cline, and Roo Code; h
         '[mcp_servers.disabled_srv]',
         'command = "nonexistent-should-not-run"',
         'enabled = false',
+        '',
+        '[mcp_servers.pasted_bearer]',
+        'url = "https://safe.example.com/mcp"',
+        `bearer_token_env_var = "${LITERAL_SECRET}"`,
       ].join('\n'),
       'utf8',
     );
@@ -1546,11 +1550,14 @@ test('audit discovers Codex TOML, VS Code Insiders JSONC, Cline, and Roo Code; h
     assert.ok(codexInsecure, JSON.stringify(offline.findings, null, 2));
     assert.equal(codexInsecure.line, 4, 'must report exact TOML line of url = "http://..."');
     assert.equal(codexInsecure.severity, 'ERROR');
-    const codexSecret = offline.findings.find(
+    const codexSecrets = offline.findings.filter(
       (f) => f.patternId === 'SEC_CLIENT_SECRET_LITERAL' && f.file.includes('.codex/config.toml'),
     );
-    assert.ok(codexSecret);
-    assert.equal(codexSecret.line, 7);
+    assert.deepEqual(
+      codexSecrets.map((f) => f.line).sort((a, b) => a - b),
+      [7, 21],
+      JSON.stringify(codexSecrets, null, 2),
+    );
     assert.ok(!(offline.stdout + offline.stderr).includes(LITERAL_SECRET));
     assert.equal(
       offline.findings.filter((f) => f.patternId === 'SEC_CLIENT_INSECURE_URL').length,

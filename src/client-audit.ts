@@ -1241,10 +1241,6 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
         const mergedHeaders: Record<string, string> = {};
         if (directHeadersRec) Object.assign(mergedHeaders, directHeadersRec);
         if (httpHeadersRec) Object.assign(mergedHeaders, httpHeadersRec);
-        const headersRec =
-          directHeadersRec || httpHeadersRec || envHttpHeadersRec || typeof rawEntry.bearer_token_env_var === 'string'
-            ? mergedHeaders
-            : undefined;
         const command = typeof rawEntry.command === 'string' && rawEntry.command.trim() ? rawEntry.command : undefined;
         const args = Array.isArray(rawEntry.args)
           ? rawEntry.args.filter((a): a is string => typeof a === 'string')
@@ -1287,7 +1283,11 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
         if (envHttpHeadersRec) {
           for (const [k, v] of Object.entries(envHttpHeadersRec)) {
             const trimmed = v.trim();
-            if (ENV_IDENTIFIER_RE.test(trimmed)) {
+            // Detect recognized token formats (e.g. ghp_..., AKIA...) even when they match ENV_IDENTIFIER_RE.
+            const pastedToken = detectConfigSecretLiteral('env_ref', trimmed);
+            if (pastedToken) {
+              recordPendingSecrets('headers', k, [...entrySegments, 'env_http_headers', k], pastedToken);
+            } else if (ENV_IDENTIFIER_RE.test(trimmed)) {
               mergedHeaders[k] = `env:${trimmed}`;
             } else {
               const det = detectConfigSecretLiteral(k, v);
@@ -1297,7 +1297,15 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
         }
         if (typeof rawEntry.bearer_token_env_var === 'string' && rawEntry.bearer_token_env_var.trim()) {
           const bearerVar = rawEntry.bearer_token_env_var.trim();
-          if (ENV_IDENTIFIER_RE.test(bearerVar)) {
+          const pastedToken = detectConfigSecretLiteral('env_ref', bearerVar);
+          if (pastedToken) {
+            recordPendingSecrets(
+              'headers',
+              'bearer_token_env_var',
+              [...entrySegments, 'bearer_token_env_var'],
+              pastedToken,
+            );
+          } else if (ENV_IDENTIFIER_RE.test(bearerVar)) {
             const hasAuth = Object.keys(mergedHeaders).some((k) => k.toLowerCase() === 'authorization');
             if (!hasAuth) mergedHeaders.Authorization = `Bearer env:${bearerVar}`;
           } else {
@@ -1312,6 +1320,7 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
             }
           }
         }
+        const headersRec = Object.keys(mergedHeaders).length > 0 ? mergedHeaders : undefined;
         if (args.length > 0) {
           for (const argDet of detectArgsSecretLiterals(args)) {
             recordPendingSecrets('args', argDet.key, [...entrySegments, 'args'], argDet);
