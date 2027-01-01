@@ -2,7 +2,7 @@
   "title": "mcp-vet",
   "repo_slug": "mcp-vet",
   "category": "CI / SECURITY",
-  "meta_right": "v0.20.0 · TS / PY · MIT",
+  "meta_right": "v0.22.0 · TS / PY · MIT",
   "tagline": "AST scanner, live probe, and pin auditor for MCP 2026-07-28 readiness, SDK v2 ports, and security.",
   "schematic": "lint",
   "status": "ok",
