@@ -1656,12 +1656,12 @@ export const AUDIT_RULES: Record<AuditRuleId, AuditRuleMeta> = {
   },
   SEC_TOOL_PIN_MISMATCH: {
     id: 'SEC_TOOL_PIN_MISMATCH',
-    label: 'live MCP tool definition drifted from SHA-256 pin lockfile',
+    label: 'live MCP tool, prompt, or resource definition drifted from SHA-256 pin lockfile',
     severity: 'ERROR',
     explanation:
-      'Live tools/list metadata no longer matches the SHA-256 canonical tool hashes recorded in the pin lockfile, indicating an unreviewed update or tool-poisoning rug pull.',
+      'Live tools/list, prompts/list, or resources/list metadata no longer matches the SHA-256 canonical hashes recorded in the pin lockfile, indicating an unreviewed update or rug pull.',
     after:
-      'Inspect the changed, added, or removed tool definitions before trusting the server; if the change is intentional, re-pin with `mcp-vet audit --probe --pin .mcp-vet-pins.json`.',
+      'Inspect the changed, added, or removed tool, prompt, or resource definitions before trusting the server; if the change is intentional, re-pin with `mcp-vet audit --probe --pin .mcp-vet-pins.json`.',
     docUrl: SECURITY_BEST_PRACTICES_URL,
   },
 };

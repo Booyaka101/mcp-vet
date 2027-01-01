@@ -136,6 +136,8 @@ export type { DialectIssue } from './schema-dialect';
 export {
   inspectTextSecurity,
   inspectToolMetadata,
+  inspectPromptMetadata,
+  inspectResourceMetadata,
   inspectHiddenUnicodeLines,
   inspectCrossServerShadowing,
   detectConfigSecretLiteral,
@@ -157,6 +159,7 @@ export type {
 export {
   auditClients,
   discoverClientConfigCandidates,
+  parseCodexMcpToml,
   ClientAuditError,
 } from './client-audit';
 export type {
@@ -165,6 +168,7 @@ export type {
   DiscoveredConfig,
   ConfiguredServer,
   ProbedServerSummary,
+  ParsedCodexMcpConfig,
 } from './client-audit';
 
 export {
@@ -174,9 +178,15 @@ export {
   IN_TOTO_STATEMENT_TYPE,
   MCP_TOOL_CONTRACT_PREDICATE_TYPE,
   PIN_MUTABLE_FIELDS,
+  PROMPT_PIN_MUTABLE_FIELDS,
+  RESOURCE_PIN_MUTABLE_FIELDS,
   canonicalJson,
   extractCanonicalTool,
+  extractCanonicalPrompt,
+  extractCanonicalResource,
   hashToolDefinition,
+  hashPromptDefinition,
+  hashResourceDefinition,
   isDsseEnvelope,
   loadPinFile,
   loadVerifiedPinLockfile,
@@ -195,11 +205,19 @@ export {
 } from './pinning';
 export type {
   PinMutableField,
+  PromptPinMutableField,
+  ResourcePinMutableField,
   CanonicalToolPayload,
+  CanonicalPromptPayload,
+  CanonicalResourcePayload,
   PinnedToolEntry,
+  PinnedPromptEntry,
+  PinnedResourceEntry,
   PinnedServerEntry,
   PinLockfile,
   ToolHashSummary,
+  PromptHashSummary,
+  ResourceHashSummary,
   LiveServerTools,
   DsseSignature,
   DsseEnvelope,

@@ -2,9 +2,9 @@
  * Shared deterministic security analyzer (`SEC_HIDDEN_UNICODE`,
  * `SEC_TOOL_POISONING`, `SEC_SENSITIVE_PATH_EXFIL`) — zero LLM calls.
  *
- * Evaluates MCP tool metadata (`name`, `description`, `inputSchema`/
- * `outputSchema` descriptions and defaults), Agent Plugin `SKILL.md` files,
- * and static source strings/lines across `probe`, `plugin`, and `scan`.
+ * Evaluates MCP tool, prompt, and resource/template metadata, Agent Plugin
+ * `SKILL.md` files, and static source strings/lines across `probe`, `plugin`,
+ * and `scan`.
  */
 import { Finding, SecurityRuleId, ALL_SECURITY_RULE_IDS, Severity } from './types';
 import { SECURITY_RULES, AUDIT_RULES } from './rules';
@@ -737,22 +737,35 @@ export function inspectTextSecurity(text: string, opts: TextSecurityOptions): Fi
   return findings;
 }
 
-interface CollectedToolStrings {
+interface CollectedMetadataStrings {
   proseStrings: { subject: string; text: string; isSchemaDefault?: boolean }[];
   propertyKeys: { subject: string; key: string }[];
 }
 
-function collectToolStrings(tool: Record<string, unknown>, displayToolName: string): CollectedToolStrings {
-  const proseStrings: CollectedToolStrings['proseStrings'] = [];
-  const propertyKeys: CollectedToolStrings['propertyKeys'] = [];
+function collectStringFields(
+  obj: Record<string, unknown>,
+  prefix: string,
+  fields: readonly string[],
+  out: CollectedMetadataStrings['proseStrings'],
+): void {
+  for (const field of fields) {
+    const value = obj[field];
+    if (typeof value === 'string' && value.length > 0) {
+      out.push({ subject: `${prefix} ${field}`, text: value });
+    }
+  }
+}
+
+function collectToolStrings(tool: Record<string, unknown>, displayToolName: string): CollectedMetadataStrings {
+  const proseStrings: CollectedMetadataStrings['proseStrings'] = [];
+  const propertyKeys: CollectedMetadataStrings['propertyKeys'] = [];
   const pushStr = (value: unknown, subject: string, isSchemaDefault = false) => {
     if (typeof value === 'string' && value.length > 0) {
       proseStrings.push({ subject, text: value, isSchemaDefault });
     }
   };
 
-  pushStr(tool.name, `tool "${displayToolName}" name`);
-  pushStr(tool.title, `tool "${displayToolName}" title`);
+  collectStringFields(tool, `tool "${displayToolName}"`, ['name', 'title'], proseStrings);
   if (isPlainObject(tool.annotations)) {
     pushStr(tool.annotations.title, `tool "${displayToolName}" annotations.title`);
   }
@@ -809,6 +822,37 @@ function collectToolStrings(tool: Record<string, unknown>, displayToolName: stri
   return { proseStrings, propertyKeys };
 }
 
+function runMetadataSecurityChecks(
+  collected: CollectedMetadataStrings,
+  opts: ToolMetadataOptions,
+  entityName?: string,
+): Finding[] {
+  const findings: Finding[] = [];
+  for (const item of collected.proseStrings) {
+    findings.push(
+      ...inspectTextSecurity(item.text, {
+        file: opts.targetLabel,
+        subject: item.subject,
+        mode: 'probe',
+        enabled: opts.enabled,
+        ...(entityName !== undefined ? { toolName: entityName } : {}),
+        isSchemaDefault: item.isSchemaDefault,
+      }),
+    );
+  }
+  for (const pk of collected.propertyKeys) {
+    findings.push(
+      ...inspectHiddenUnicodeLines([pk.key], {
+        file: opts.targetLabel,
+        subject: pk.subject,
+        mode: 'probe',
+        enabled: opts.enabled,
+      }),
+    );
+  }
+  return findings;
+}
+
 /**
  * Inspect a single tool returned by `tools/list` (`name`, `title`,
  * `description`, `inputSchema`, `outputSchema`, including nested property
@@ -819,33 +863,60 @@ export function inspectToolMetadata(tool: unknown, opts: ToolMetadataOptions): F
   if (!isPlainObject(tool)) return [];
   const toolName = typeof tool.name === 'string' ? tool.name : '(unnamed tool)';
   const displayToolName = sanitizeExcerpt(toolName);
-  const { proseStrings, propertyKeys } = collectToolStrings(tool, displayToolName);
-  const findings: Finding[] = [];
+  return runMetadataSecurityChecks(collectToolStrings(tool, displayToolName), opts, toolName);
+}
 
-  for (const item of proseStrings) {
-    findings.push(
-      ...inspectTextSecurity(item.text, {
-        file: opts.targetLabel,
-        subject: item.subject,
-        mode: 'probe',
-        enabled: opts.enabled,
-        toolName,
-        isSchemaDefault: item.isSchemaDefault,
-      }),
-    );
+/**
+ * Inspect a single prompt returned by `prompts/list` (`name`, `title`,
+ * `description`, and `arguments[]` names/titles/descriptions) with the shared
+ * deterministic `SEC_*` analyzers.
+ */
+export function inspectPromptMetadata(prompt: unknown, opts: ToolMetadataOptions): Finding[] {
+  if (!isPlainObject(prompt)) return [];
+  const rawName = typeof prompt.name === 'string' && prompt.name ? prompt.name : '(unnamed prompt)';
+  const prefix = `prompt "${sanitizeExcerpt(rawName)}"`;
+  const proseStrings: CollectedMetadataStrings['proseStrings'] = [];
+  collectStringFields(prompt, prefix, ['name', 'title', 'description'], proseStrings);
+  if (Array.isArray(prompt.arguments)) {
+    prompt.arguments.forEach((arg, idx) => {
+      if (!isPlainObject(arg)) return;
+      for (const field of ['name', 'title', 'description'] as const) {
+        const val = arg[field];
+        if (typeof val === 'string' && val.length > 0) {
+          proseStrings.push({ subject: `${prefix} arguments[${idx}].${field}`, text: val });
+        }
+      }
+    });
   }
-  for (const pk of propertyKeys) {
-    findings.push(
-      ...inspectHiddenUnicodeLines([pk.key], {
-        file: opts.targetLabel,
-        subject: pk.subject,
-        mode: 'probe',
-        enabled: opts.enabled,
-      }),
-    );
-  }
+  return runMetadataSecurityChecks({ proseStrings, propertyKeys: [] }, opts, rawName);
+}
 
-  return findings;
+/**
+ * Inspect a single resource or resource template returned by `resources/list`
+ * or `resources/templates/list` (`name`, `title`, `uri`/`uriTemplate`,
+ * `description`) with the shared deterministic `SEC_*` analyzers.
+ */
+export function inspectResourceMetadata(resource: unknown, opts: ToolMetadataOptions): Finding[] {
+  if (!isPlainObject(resource)) return [];
+  const hasUri = typeof resource.uri === 'string' && resource.uri.length > 0;
+  const hasTemplate = typeof resource.uriTemplate === 'string' && resource.uriTemplate.length > 0;
+  const labelKind = !hasUri && hasTemplate ? 'resource template' : 'resource';
+  const rawId = hasUri
+    ? (resource.uri as string)
+    : hasTemplate
+      ? (resource.uriTemplate as string)
+      : typeof resource.name === 'string' && resource.name
+        ? resource.name
+        : '(unnamed resource)';
+  const proseStrings: CollectedMetadataStrings['proseStrings'] = [];
+  collectStringFields(
+    resource,
+    `${labelKind} "${sanitizeExcerpt(rawId)}"`,
+    ['name', 'title', 'uri', 'uriTemplate', 'description'],
+    proseStrings,
+  );
+  const entityName = typeof resource.name === 'string' ? resource.name : undefined;
+  return runMetadataSecurityChecks({ proseStrings, propertyKeys: [] }, opts, entityName);
 }
 
 // ---------------------------------------------------------------------------

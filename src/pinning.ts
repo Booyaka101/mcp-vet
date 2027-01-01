@@ -1,11 +1,13 @@
 /**
- * Deterministic canonical JSON + SHA-256 tool-definition pinning for
+ * Deterministic canonical JSON + SHA-256 tool, prompt, and resource pinning for
  * `mcp-vet audit` (`--pin` and `--verify-pins`).
  *
- * Hashes `{ name, title, description, inputSchema, outputSchema }` using sorted
- * object keys so equivalent tool schemas produce identical digests across
- * platforms, plus per-field hashes to report added/removed/changed fields on
- * rug-pull drift.
+ * Hashes tools (`{ name, title, description, inputSchema, outputSchema }`),
+ * plus additive optional prompts (`{ name, title, description, arguments }`)
+ * and resources (`{ uri, uriTemplate, name, title, description, mimeType }`)
+ * using sorted object keys so equivalent definitions produce identical digests
+ * across platforms. Legacy v1 lockfiles omitting `prompts`/`resources` continue
+ * to verify without false positives.
  */
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
@@ -26,6 +28,12 @@ export const MCP_TOOL_CONTRACT_PREDICATE_TYPE =
 export const PIN_MUTABLE_FIELDS = ['title', 'description', 'inputSchema', 'outputSchema'] as const;
 export type PinMutableField = (typeof PIN_MUTABLE_FIELDS)[number];
 
+export const PROMPT_PIN_MUTABLE_FIELDS = ['title', 'description', 'arguments'] as const;
+export type PromptPinMutableField = (typeof PROMPT_PIN_MUTABLE_FIELDS)[number];
+
+export const RESOURCE_PIN_MUTABLE_FIELDS = ['name', 'title', 'description', 'mimeType'] as const;
+export type ResourcePinMutableField = (typeof RESOURCE_PIN_MUTABLE_FIELDS)[number];
+
 export interface CanonicalToolPayload {
   name: string;
   title: string | null;
@@ -34,9 +42,35 @@ export interface CanonicalToolPayload {
   outputSchema: unknown;
 }
 
+export interface CanonicalPromptPayload {
+  name: string;
+  title: string | null;
+  description: string | null;
+  arguments: unknown;
+}
+
+export interface CanonicalResourcePayload {
+  uri: string | null;
+  uriTemplate: string | null;
+  name: string | null;
+  title: string | null;
+  description: string | null;
+  mimeType: string | null;
+}
+
 export interface PinnedToolEntry {
   hash: string;
   fields?: Partial<Record<PinMutableField, string>>;
+}
+
+export interface PinnedPromptEntry {
+  hash: string;
+  fields?: Partial<Record<PromptPinMutableField, string>>;
+}
+
+export interface PinnedResourceEntry {
+  hash: string;
+  fields?: Partial<Record<ResourcePinMutableField, string>>;
 }
 
 export interface PinnedServerEntry {
@@ -47,6 +81,8 @@ export interface PinnedServerEntry {
   target: string;
   pinnedAt: string;
   tools: Record<string, PinnedToolEntry>;
+  prompts?: Record<string, PinnedPromptEntry>;
+  resources?: Record<string, PinnedResourceEntry>;
 }
 
 export interface PinLockfile {
@@ -61,6 +97,18 @@ export interface ToolHashSummary {
   fields: Record<PinMutableField, string>;
 }
 
+export interface PromptHashSummary {
+  name: string;
+  hash: string;
+  fields: Record<PromptPinMutableField, string>;
+}
+
+export interface ResourceHashSummary {
+  key: string;
+  hash: string;
+  fields: Record<ResourcePinMutableField, string>;
+}
+
 export interface LiveServerTools {
   client: string;
   configAbsPath: string;
@@ -70,6 +118,8 @@ export interface LiveServerTools {
   transport: 'stdio' | 'http' | 'sse';
   target: string;
   tools: unknown[];
+  prompts?: unknown[];
+  resources?: unknown[];
   probeFailed?: boolean;
 }
 
@@ -128,8 +178,21 @@ export type DsseVerificationResult =
 
 export interface PinLockfileDiffItem {
   serverKey: string;
-  kind: 'server-added' | 'server-removed' | 'tool-added' | 'tool-removed' | 'tool-changed';
+  kind:
+    | 'server-added'
+    | 'server-removed'
+    | 'tool-added'
+    | 'tool-removed'
+    | 'tool-changed'
+    | 'prompt-added'
+    | 'prompt-removed'
+    | 'prompt-changed'
+    | 'resource-added'
+    | 'resource-removed'
+    | 'resource-changed';
   toolName?: string;
+  promptName?: string;
+  resourceKey?: string;
   changedFields?: string[];
   detail: string;
 }
@@ -180,14 +243,44 @@ export function canonicalJson(value: unknown, seen = new WeakSet<object>()): str
   }
 }
 
+function optString(val: unknown): string | null {
+  return typeof val === 'string' ? val : null;
+}
+
+function nonEmptyString(val: unknown): string | null {
+  return typeof val === 'string' && val.length > 0 ? val : null;
+}
+
 export function extractCanonicalTool(tool: unknown): CanonicalToolPayload {
   const t = isPlainObject(tool) ? tool : {};
   return {
-    name: typeof t.name === 'string' && t.name.length > 0 ? t.name : '(unnamed)',
-    title: typeof t.title === 'string' ? t.title : null,
-    description: typeof t.description === 'string' ? t.description : null,
+    name: nonEmptyString(t.name) ?? '(unnamed)',
+    title: optString(t.title),
+    description: optString(t.description),
     inputSchema: t.inputSchema !== undefined ? t.inputSchema : null,
     outputSchema: t.outputSchema !== undefined ? t.outputSchema : null,
+  };
+}
+
+export function extractCanonicalPrompt(prompt: unknown): CanonicalPromptPayload {
+  const p = isPlainObject(prompt) ? prompt : {};
+  return {
+    name: nonEmptyString(p.name) ?? '(unnamed)',
+    title: optString(p.title),
+    description: optString(p.description),
+    arguments: Array.isArray(p.arguments) ? p.arguments : null,
+  };
+}
+
+export function extractCanonicalResource(resource: unknown): CanonicalResourcePayload {
+  const r = isPlainObject(resource) ? resource : {};
+  return {
+    uri: nonEmptyString(r.uri),
+    uriTemplate: nonEmptyString(r.uriTemplate),
+    name: optString(r.name),
+    title: optString(r.title),
+    description: optString(r.description),
+    mimeType: optString(r.mimeType),
   };
 }
 
@@ -196,17 +289,37 @@ export function sha256Canonical(value: unknown): string {
   return `sha256:${hex}`;
 }
 
+function hashMutableFields<F extends string>(
+  payload: Record<string, unknown>,
+  mutableFields: readonly F[],
+): { hash: string; fields: Record<F, string> } {
+  const fields = {} as Record<F, string>;
+  for (const f of mutableFields) fields[f] = sha256Canonical(payload[f]);
+  return { hash: sha256Canonical(payload), fields };
+}
+
 export function hashToolDefinition(tool: unknown): ToolHashSummary {
   const payload = extractCanonicalTool(tool);
   return {
     name: payload.name,
-    hash: sha256Canonical(payload),
-    fields: {
-      title: sha256Canonical(payload.title),
-      description: sha256Canonical(payload.description),
-      inputSchema: sha256Canonical(payload.inputSchema),
-      outputSchema: sha256Canonical(payload.outputSchema),
-    },
+    ...hashMutableFields(payload as unknown as Record<string, unknown>, PIN_MUTABLE_FIELDS),
+  };
+}
+
+export function hashPromptDefinition(prompt: unknown): PromptHashSummary {
+  const payload = extractCanonicalPrompt(prompt);
+  return {
+    name: payload.name,
+    ...hashMutableFields(payload as unknown as Record<string, unknown>, PROMPT_PIN_MUTABLE_FIELDS),
+  };
+}
+
+export function hashResourceDefinition(resource: unknown): ResourceHashSummary {
+  const payload = extractCanonicalResource(resource);
+  const key = payload.uri ?? payload.uriTemplate ?? nonEmptyString(payload.name) ?? '(unnamed)';
+  return {
+    key,
+    ...hashMutableFields(payload as unknown as Record<string, unknown>, RESOURCE_PIN_MUTABLE_FIELDS),
   };
 }
 
@@ -368,15 +481,24 @@ export function buildInTotoStatement(lockfile: PinLockfile): InTotoToolContractS
   ];
   for (const serverKey of Object.keys(lockfile.servers).sort()) {
     const entry = lockfile.servers[serverKey];
-    if (!entry || !isPlainObject(entry.tools)) continue;
-    for (const toolName of Object.keys(entry.tools).sort()) {
-      const toolEntry = entry.tools[toolName];
-      if (!toolEntry || typeof toolEntry.hash !== 'string') continue;
-      subjects.push({
-        name: `${serverKey}/${toolName}`,
-        digest: { sha256: stripSha256Prefix(toolEntry.hash) },
-      });
-    }
+    if (!entry) continue;
+    const appendSubjects = (
+      map: Record<string, { hash: string }> | undefined,
+      namePrefix: string,
+    ) => {
+      if (!isPlainObject(map)) return;
+      for (const itemName of Object.keys(map).sort()) {
+        const itemEntry = map[itemName];
+        if (!itemEntry || typeof itemEntry.hash !== 'string') continue;
+        subjects.push({
+          name: `${serverKey}/${namePrefix}${itemName}`,
+          digest: { sha256: stripSha256Prefix(itemEntry.hash) },
+        });
+      }
+    };
+    appendSubjects(entry.tools, '');
+    appendSubjects(entry.prompts, 'prompt:');
+    appendSubjects(entry.resources, 'resource:');
   }
   return {
     _type: IN_TOTO_STATEMENT_TYPE,
@@ -415,6 +537,8 @@ export function signPinFile(
   keyId: string;
   serverCount: number;
   toolCount: number;
+  promptCount: number;
+  resourceCount: number;
 } {
   const lockfile = loadPinFile(pinFilePath);
   const envelope = signPinLockfile(lockfile, privateKeyPem);
@@ -427,8 +551,12 @@ export function signPinFile(
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
   fs.writeFileSync(targetPath, JSON.stringify(envelope, null, 2) + '\n', 'utf8');
   let toolCount = 0;
+  let promptCount = 0;
+  let resourceCount = 0;
   for (const s of Object.values(lockfile.servers)) {
     toolCount += Object.keys(s.tools ?? {}).length;
+    promptCount += isPlainObject(s.prompts) ? Object.keys(s.prompts).length : 0;
+    resourceCount += isPlainObject(s.resources) ? Object.keys(s.resources).length : 0;
   }
   return {
     path: targetPath,
@@ -436,6 +564,8 @@ export function signPinFile(
     keyId: envelope.signatures[0].keyid,
     serverCount: Object.keys(lockfile.servers).length,
     toolCount,
+    promptCount,
+    resourceCount,
   };
 }
 
@@ -592,9 +722,82 @@ export function verifySignedPinFile(
   return verifyDsseEnvelope(parsed, publicKeyPem);
 }
 
+interface SectionDrift {
+  added: string[];
+  removed: string[];
+  changed: { name: string; fields: string[]; fromHash: string; toHash: string }[];
+}
+
+function diffPinnedSection<F extends string>(
+  pinnedMap: Record<string, { hash: string; fields?: Partial<Record<F, string>> }>,
+  currentMap: Record<string, { hash: string; fields?: Partial<Record<F, string>> }>,
+  mutableFields: readonly F[],
+): SectionDrift {
+  const added: string[] = [];
+  const removed: string[] = [];
+  const changed: SectionDrift['changed'] = [];
+  const sortKeys = (keys: string[]) => keys.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  for (const name of sortKeys(Object.keys(currentMap))) {
+    const cur = currentMap[name];
+    const pin = pinnedMap[name];
+    if (!pin) {
+      added.push(name);
+    } else if (cur.hash !== pin.hash) {
+      const changedFields: string[] = [];
+      for (const f of mutableFields) {
+        if (pin.fields?.[f] !== undefined && cur.fields?.[f] !== undefined && cur.fields[f] !== pin.fields[f]) {
+          changedFields.push(f);
+        }
+      }
+      changed.push({
+        name,
+        fields: changedFields.length > 0 ? changedFields : ['definition'],
+        fromHash: pin.hash,
+        toHash: cur.hash,
+      });
+    }
+  }
+  for (const name of sortKeys(Object.keys(pinnedMap))) {
+    if (!(name in currentMap)) removed.push(name);
+  }
+  return { added, removed, changed };
+}
+
+function buildSortedPinSection<F extends string>(
+  items: unknown[],
+  hasher: (item: unknown) => { key: string; hash: string; fields: Record<F, string> },
+): { map: Record<string, { hash: string; fields: Record<F, string> }>; count: number } {
+  const unsorted: Record<string, { hash: string; fields: Record<F, string> }> = {};
+  let count = 0;
+  for (const raw of items) {
+    const h = hasher(raw);
+    unsorted[h.key] = { hash: h.hash, fields: h.fields };
+    count++;
+  }
+  const map: Record<string, { hash: string; fields: Record<F, string> }> = {};
+  for (const k of Object.keys(unsorted).sort()) {
+    map[k] = unsorted[k];
+  }
+  return { map, count };
+}
+
+function formatServerInventoryCounts(entry: Pick<PinnedServerEntry, 'tools' | 'prompts' | 'resources'>): string {
+  const parts = [`${Object.keys(entry.tools ?? {}).length} tool(s)`];
+  if (isPlainObject(entry.prompts) && Object.keys(entry.prompts).length > 0) {
+    parts.push(`${Object.keys(entry.prompts).length} prompt(s)`);
+  }
+  if (isPlainObject(entry.resources) && Object.keys(entry.resources).length > 0) {
+    parts.push(`${Object.keys(entry.resources).length} resource(s)`);
+  }
+  return parts.join(', ');
+}
+
 /**
  * Compare two `PinLockfile`s (e.g. a verified DSSE baseline against a local
- * pin snapshot) and return structured drift items for added/removed/changed tools.
+ * pin snapshot) and return structured drift items for added/removed/changed
+ * tools, prompts, and resources. Legacy lockfiles omitting `prompts` or
+ * `resources` do not produce false drift.
  */
 export function diffPinLockfiles(
   expected: PinLockfile,
@@ -603,6 +806,42 @@ export function diffPinLockfiles(
   const diffs: PinLockfileDiffItem[] = [];
   const allServerKeys = [...new Set([...Object.keys(expected.servers), ...Object.keys(actual.servers)])].sort();
 
+  const pushSectionDiffs = <F extends string>(
+    serverKey: string,
+    noun: 'tool' | 'prompt' | 'resource',
+    expMap: Record<string, { hash: string; fields?: Partial<Record<F, string>> }>,
+    actMap: Record<string, { hash: string; fields?: Partial<Record<F, string>> }>,
+    mutableFields: readonly F[],
+  ) => {
+    const d = diffPinnedSection(expMap, actMap, mutableFields);
+    const idField = noun === 'tool' ? 'toolName' : noun === 'prompt' ? 'promptName' : 'resourceKey';
+    for (const name of d.added) {
+      diffs.push({
+        serverKey,
+        kind: `${noun}-added`,
+        [idField]: name,
+        detail: `added ${noun} "${name}" (${actMap[name].hash.slice(0, 19)}...)`,
+      });
+    }
+    for (const name of d.removed) {
+      diffs.push({
+        serverKey,
+        kind: `${noun}-removed`,
+        [idField]: name,
+        detail: `removed ${noun} "${name}" (was ${expMap[name].hash.slice(0, 19)}...)`,
+      });
+    }
+    for (const c of d.changed) {
+      diffs.push({
+        serverKey,
+        kind: `${noun}-changed`,
+        [idField]: c.name,
+        changedFields: c.fields,
+        detail: `drifted ${noun} "${c.name}" [${c.fields.join(', ')}] (${c.fromHash.slice(0, 19)}... -> ${c.toHash.slice(0, 19)}...)`,
+      });
+    }
+  };
+
   for (const serverKey of allServerKeys) {
     const expSrv = expected.servers[serverKey];
     const actSrv = actual.servers[serverKey];
@@ -610,7 +849,7 @@ export function diffPinLockfiles(
       diffs.push({
         serverKey,
         kind: 'server-added',
-        detail: `unpinned server "${actSrv.serverName}" (${Object.keys(actSrv.tools ?? {}).length} tool(s))`,
+        detail: `unpinned server "${actSrv.serverName}" (${formatServerInventoryCounts(actSrv)})`,
       });
       continue;
     }
@@ -618,46 +857,34 @@ export function diffPinLockfiles(
       diffs.push({
         serverKey,
         kind: 'server-removed',
-        detail: `missing pinned server "${expSrv.serverName}" (${Object.keys(expSrv.tools ?? {}).length} tool(s))`,
+        detail: `missing pinned server "${expSrv.serverName}" (${formatServerInventoryCounts(expSrv)})`,
       });
       continue;
     }
-    const expTools = isPlainObject(expSrv.tools) ? expSrv.tools : {};
-    const actTools = isPlainObject(actSrv.tools) ? actSrv.tools : {};
-    const allTools = [...new Set([...Object.keys(expTools), ...Object.keys(actTools)])].sort();
-    for (const toolName of allTools) {
-      const expT = expTools[toolName];
-      const actT = actTools[toolName];
-      if (!expT && actT) {
-        diffs.push({
-          serverKey,
-          kind: 'tool-added',
-          toolName,
-          detail: `added tool "${toolName}" (${actT.hash.slice(0, 19)}...)`,
-        });
-      } else if (expT && !actT) {
-        diffs.push({
-          serverKey,
-          kind: 'tool-removed',
-          toolName,
-          detail: `removed tool "${toolName}" (was ${expT.hash.slice(0, 19)}...)`,
-        });
-      } else if (expT && actT && expT.hash !== actT.hash) {
-        const changedFields: string[] = [];
-        for (const f of PIN_MUTABLE_FIELDS) {
-          if (expT.fields?.[f] !== undefined && actT.fields?.[f] !== undefined && expT.fields[f] !== actT.fields[f]) {
-            changedFields.push(f);
-          }
-        }
-        const fieldsList = changedFields.length > 0 ? changedFields : ['definition'];
-        diffs.push({
-          serverKey,
-          kind: 'tool-changed',
-          toolName,
-          changedFields: fieldsList,
-          detail: `drifted tool "${toolName}" [${fieldsList.join(', ')}] (${expT.hash.slice(0, 19)}... -> ${actT.hash.slice(0, 19)}...)`,
-        });
-      }
+    pushSectionDiffs(
+      serverKey,
+      'tool',
+      isPlainObject(expSrv.tools) ? expSrv.tools : {},
+      isPlainObject(actSrv.tools) ? actSrv.tools : {},
+      PIN_MUTABLE_FIELDS,
+    );
+    if (isPlainObject(expSrv.prompts)) {
+      pushSectionDiffs(
+        serverKey,
+        'prompt',
+        expSrv.prompts,
+        isPlainObject(actSrv.prompts) ? actSrv.prompts : {},
+        PROMPT_PIN_MUTABLE_FIELDS,
+      );
+    }
+    if (isPlainObject(expSrv.resources)) {
+      pushSectionDiffs(
+        serverKey,
+        'resource',
+        expSrv.resources,
+        isPlainObject(actSrv.resources) ? actSrv.resources : {},
+        RESOURCE_PIN_MUTABLE_FIELDS,
+      );
     }
   }
   return diffs;
@@ -671,7 +898,14 @@ export function savePinFile(
   pinFilePath: string,
   servers: LiveServerTools[],
   now = new Date().toISOString(),
-): { path: string; lockfile: PinLockfile; updatedServers: number; pinnedTools: number } {
+): {
+  path: string;
+  lockfile: PinLockfile;
+  updatedServers: number;
+  pinnedTools: number;
+  pinnedPrompts: number;
+  pinnedResources: number;
+} {
   const abs = path.resolve(pinFilePath);
   let existing: PinLockfile | null = null;
   if (fs.existsSync(abs)) {
@@ -680,32 +914,41 @@ export function savePinFile(
   const mergedServers: Record<string, PinnedServerEntry> = existing ? { ...existing.servers } : {};
   let updatedServers = 0;
   let pinnedTools = 0;
+  let pinnedPrompts = 0;
+  let pinnedResources = 0;
 
   for (const s of servers) {
     if (s.probeFailed) continue;
     const key = makeServerKey(s.configAbsPath, s.serverName, abs);
-    const toolsMap: Record<string, PinnedToolEntry> = {};
-    for (const rawTool of s.tools) {
-      const hashed = hashToolDefinition(rawTool);
-      toolsMap[hashed.name] = {
-        hash: hashed.hash,
-        fields: hashed.fields,
-      };
-      pinnedTools++;
-    }
-    const sortedTools: Record<string, PinnedToolEntry> = {};
-    for (const name of Object.keys(toolsMap).sort()) {
-      sortedTools[name] = toolsMap[name];
-    }
-    mergedServers[key] = {
+    const toolsSec = buildSortedPinSection(s.tools, (t) => {
+      const h = hashToolDefinition(t);
+      return { key: h.name, hash: h.hash, fields: h.fields };
+    });
+    pinnedTools += toolsSec.count;
+
+    const entry: PinnedServerEntry = {
       client: s.client,
       configFile: makeConfigKey(s.configAbsPath, abs),
       serverName: s.serverName,
       transport: s.transport,
       target: s.target,
       pinnedAt: now,
-      tools: sortedTools,
+      tools: toolsSec.map,
     };
+    if (s.prompts !== undefined) {
+      const promptsSec = buildSortedPinSection(s.prompts, (p) => {
+        const h = hashPromptDefinition(p);
+        return { key: h.name, hash: h.hash, fields: h.fields };
+      });
+      entry.prompts = promptsSec.map;
+      pinnedPrompts += promptsSec.count;
+    }
+    if (s.resources !== undefined) {
+      const resourcesSec = buildSortedPinSection(s.resources, hashResourceDefinition);
+      entry.resources = resourcesSec.map;
+      pinnedResources += resourcesSec.count;
+    }
+    mergedServers[key] = entry;
     updatedServers++;
   }
 
@@ -721,7 +964,7 @@ export function savePinFile(
   };
   fs.mkdirSync(path.dirname(abs), { recursive: true });
   fs.writeFileSync(abs, JSON.stringify(lockfile, null, 2) + '\n', 'utf8');
-  return { path: abs, lockfile, updatedServers, pinnedTools };
+  return { path: abs, lockfile, updatedServers, pinnedTools, pinnedPrompts, pinnedResources };
 }
 
 export function loadVerifiedPinLockfile(
@@ -783,16 +1026,19 @@ export function verifyToolPins(
     if (s.probeFailed) continue;
 
     const pinned = matchedPin?.entry;
-    const currentByName = new Map<string, ToolHashSummary>();
-    for (const t of s.tools) {
+    const currentTools = buildSortedPinSection(s.tools, (t) => {
       const h = hashToolDefinition(t);
-      currentByName.set(h.name, h);
-    }
+      return { key: h.name, hash: h.hash, fields: h.fields };
+    }).map;
 
     if (!pinned) {
       driftedServers++;
-      const names = [...currentByName.keys()].sort().map((n) => sanitizeExcerpt(n));
+      const names = Object.keys(currentTools).sort().map((n) => sanitizeExcerpt(n));
       const toolSummary = names.length ? names.join(', ') : '(no tools)';
+      const extraCounts: string[] = [];
+      if (s.prompts && s.prompts.length > 0) extraCounts.push(`${s.prompts.length} prompt(s)`);
+      if (s.resources && s.resources.length > 0) extraCounts.push(`${s.resources.length} resource(s)`);
+      const extraPart = extraCounts.length > 0 ? `, ${extraCounts.join(', ')}` : '';
       findings.push({
         file: s.configDisplay,
         line: s.line,
@@ -800,9 +1046,9 @@ export function verifyToolPins(
         patternLabel: meta.label,
         severity: meta.severity,
         confidence: 'high',
-        explanation: `server "${sanitizeExcerpt(s.serverName)}" is not pinned in ${path.basename(abs)} (added: ${toolSummary}) — ${meta.explanation}`,
+        explanation: `server "${sanitizeExcerpt(s.serverName)}" is not pinned in ${path.basename(abs)} (added: ${toolSummary}${extraPart}) — ${meta.explanation}`,
         docUrl: meta.docUrl,
-        before: `added server "${sanitizeExcerpt(s.serverName)}" with ${currentByName.size} unpinned tool(s): ${toolSummary}`,
+        before: `added server "${sanitizeExcerpt(s.serverName)}" with ${Object.keys(currentTools).length} unpinned tool(s)${extraPart}: ${toolSummary}`,
         after: meta.after,
         absPath: s.configAbsPath,
       });
@@ -810,63 +1056,63 @@ export function verifyToolPins(
     }
 
     verifiedServers++;
-    const pinnedTools = isPlainObject(pinned.tools) ? pinned.tools : {};
-    const added: string[] = [];
-    const removed: string[] = [];
-    const changed: { name: string; fields: string[]; fromHash: string; toHash: string }[] = [];
-
-    for (const [name, cur] of [...currentByName.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-      const pin = pinnedTools[name];
-      if (!pin) {
-        added.push(name);
-      } else if (cur.hash !== pin.hash) {
-        const changedFields: string[] = [];
-        for (const f of PIN_MUTABLE_FIELDS) {
-          if (pin.fields && pin.fields[f] !== undefined && cur.fields[f] !== pin.fields[f]) {
-            changedFields.push(f);
-          }
-        }
-        changed.push({
-          name,
-          fields: changedFields.length > 0 ? changedFields : ['definition'],
-          fromHash: pin.hash,
-          toHash: cur.hash,
-        });
-      }
-    }
-
-    for (const name of Object.keys(pinnedTools).sort()) {
-      if (!currentByName.has(name)) removed.push(name);
-    }
-
-    if (added.length === 0 && removed.length === 0 && changed.length === 0) continue;
-
-    driftedServers++;
     const summaryParts: string[] = [];
     const detailParts: string[] = [];
-    if (added.length > 0) {
-      const list = added.map((n) => sanitizeExcerpt(n)).join(', ');
-      summaryParts.push(`added: ${list}`);
-      detailParts.push(`added: ${added.map((n) => `${sanitizeExcerpt(n)} (${currentByName.get(n)!.hash.slice(0, 19)}...)`).join(', ')}`);
+    const driftedScopes: string[] = [];
+
+    const collectDrift = <F extends string>(
+      noun: 'tool' | 'prompt' | 'resource',
+      pinnedMap: Record<string, { hash: string; fields?: Partial<Record<F, string>> }>,
+      currentMap: Record<string, { hash: string; fields?: Partial<Record<F, string>> }>,
+      mutableFields: readonly F[],
+    ) => {
+      const d = diffPinnedSection(pinnedMap, currentMap, mutableFields);
+      if (d.added.length === 0 && d.removed.length === 0 && d.changed.length === 0) return;
+      driftedScopes.push(noun);
+      const fmtName = (n: string) => (noun === 'tool' ? sanitizeExcerpt(n) : `${noun} "${sanitizeExcerpt(n)}"`);
+      if (d.added.length > 0) {
+        summaryParts.push(`added: ${d.added.map(fmtName).join(', ')}`);
+        detailParts.push(
+          `added: ${d.added.map((n) => `${fmtName(n)} (${currentMap[n].hash.slice(0, 19)}...)`).join(', ')}`,
+        );
+      }
+      if (d.removed.length > 0) {
+        summaryParts.push(`removed: ${d.removed.map(fmtName).join(', ')}`);
+        detailParts.push(
+          `removed: ${d.removed.map((n) => `${fmtName(n)} (was ${pinnedMap[n].hash.slice(0, 19)}...)`).join(', ')}`,
+        );
+      }
+      if (d.changed.length > 0) {
+        summaryParts.push(
+          `changed: ${d.changed.map((c) => `${fmtName(c.name)} (${c.fields.join(', ')})`).join('; ')}`,
+        );
+        detailParts.push(
+          `changed: ${d.changed
+            .map(
+              (c) =>
+                `${fmtName(c.name)} [${c.fields.join(', ')}] (${c.fromHash.slice(0, 19)}... -> ${c.toHash.slice(0, 19)}...)`,
+            )
+            .join('; ')}`,
+        );
+      }
+    };
+
+    collectDrift('tool', isPlainObject(pinned.tools) ? pinned.tools : {}, currentTools, PIN_MUTABLE_FIELDS);
+    if (isPlainObject(pinned.prompts)) {
+      const currentPrompts = buildSortedPinSection(s.prompts ?? [], (p) => {
+        const h = hashPromptDefinition(p);
+        return { key: h.name, hash: h.hash, fields: h.fields };
+      }).map;
+      collectDrift('prompt', pinned.prompts, currentPrompts, PROMPT_PIN_MUTABLE_FIELDS);
     }
-    if (removed.length > 0) {
-      const list = removed.map((n) => sanitizeExcerpt(n)).join(', ');
-      summaryParts.push(`removed: ${list}`);
-      detailParts.push(`removed: ${removed.map((n) => `${sanitizeExcerpt(n)} (was ${pinnedTools[n].hash.slice(0, 19)}...)`).join(', ')}`);
-    }
-    if (changed.length > 0) {
-      const list = changed.map((c) => `${sanitizeExcerpt(c.name)} (${c.fields.join(', ')})`).join('; ');
-      summaryParts.push(`changed: ${list}`);
-      detailParts.push(
-        `changed: ${changed
-          .map(
-            (c) =>
-              `${sanitizeExcerpt(c.name)} [${c.fields.join(', ')}] (${c.fromHash.slice(0, 19)}... -> ${c.toHash.slice(0, 19)}...)`,
-          )
-          .join('; ')}`,
-      );
+    if (isPlainObject(pinned.resources)) {
+      const currentResources = buildSortedPinSection(s.resources ?? [], hashResourceDefinition).map;
+      collectDrift('resource', pinned.resources, currentResources, RESOURCE_PIN_MUTABLE_FIELDS);
     }
 
+    if (driftedScopes.length === 0) continue;
+
+    driftedServers++;
     findings.push({
       file: s.configDisplay,
       line: s.line,
@@ -874,7 +1120,7 @@ export function verifyToolPins(
       patternLabel: meta.label,
       severity: meta.severity,
       confidence: 'high',
-      explanation: `server "${sanitizeExcerpt(s.serverName)}" tool pin drift (${summaryParts.join('; ')}) — ${meta.explanation}`,
+      explanation: `server "${sanitizeExcerpt(s.serverName)}" ${driftedScopes.join('/')} pin drift (${summaryParts.join('; ')}) — ${meta.explanation}`,
       docUrl: meta.docUrl,
       before: detailParts.join(' | '),
       after: meta.after,
@@ -890,6 +1136,13 @@ export function verifyToolPins(
     const cfgCheck = process.platform === 'win32' ? entryCfgKey.toLowerCase() : entryCfgKey;
     if (!auditedConfigMatchSet.has(cfgCheck)) continue;
     const removedTools = Object.keys(entry.tools ?? {}).sort();
+    const removedPrompts = isPlainObject(entry.prompts) ? Object.keys(entry.prompts).sort() : [];
+    const removedResources = isPlainObject(entry.resources) ? Object.keys(entry.resources).sort() : [];
+    const removedParts = [
+      removedTools.length > 0 ? removedTools.join(', ') : '',
+      removedPrompts.length > 0 ? `prompt(s): ${removedPrompts.join(', ')}` : '',
+      removedResources.length > 0 ? `resource(s): ${removedResources.join(', ')}` : '',
+    ].filter(Boolean);
     driftedServers++;
     findings.push({
       file: entryCfgKey,
@@ -898,9 +1151,9 @@ export function verifyToolPins(
       patternLabel: meta.label,
       severity: meta.severity,
       confidence: 'high',
-      explanation: `pinned server "${sanitizeExcerpt(entry.serverName)}" is missing from config (removed: ${removedTools.join(', ') || 'none'}) — ${meta.explanation}`,
+      explanation: `pinned server "${sanitizeExcerpt(entry.serverName)}" is missing from config (removed: ${removedParts.join('; ') || 'none'}) — ${meta.explanation}`,
       docUrl: meta.docUrl,
-      before: `removed server "${sanitizeExcerpt(entry.serverName)}" (${removedTools.length} pinned tool(s))`,
+      before: `removed server "${sanitizeExcerpt(entry.serverName)}" (${formatServerInventoryCounts(entry)})`,
       after: meta.after,
     });
   }

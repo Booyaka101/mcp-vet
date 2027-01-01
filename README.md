@@ -681,7 +681,7 @@ Beyond static source scanning, `mcp-vet` ships four additional workflows under t
 - **`mcp-vet probe <url|cmd>`** (`run` alias): vets a running stdio or Streamable HTTP server for schema dialect, stateless first contact, `server/discover`, `-32602` error codes, 21 extra `--spec 2026-07-28` checks (including OAuth 2.1 PRM/AS discovery and `--oauth-login` PKCE S256 / device grant), and `--fuzz` negative-space fuzzing with `ddmin` shrinking.
 - **`mcp-vet plugin <dir>`**: validates Agent Plugins 1.0 `plugin.json`, `mcp.json`, and `skills/<name>/SKILL.md` offline, then scans bundled `./`-relative server source with all protocol and `SEC_*` rules.
 - **`SEC_*` security checks**: deterministic, zero-LLM checks for hidden Unicode/Bidi controls, tool poisoning, and credential-path exfiltration across `probe`, `plugin`, and static scans (disable with `--no-security`).
-- **`mcp-vet audit` & `mcp-vet pin`**: audits AI-client MCP configs offline across Claude Desktop, Cursor, Claude Code, VS Code, Windsurf, and Gemini CLI, with opt-in `--probe`, cross-server shadowing detection, SHA-256 tool pinning, and Ed25519 DSSE/in-toto signed envelopes.
+- **`mcp-vet audit` & `mcp-vet pin`**: audits AI-client MCP configs offline across Claude Desktop, Cursor, Claude Code, VS Code, VS Code Insiders, Cline, Roo Code, Windsurf, Gemini CLI, and OpenAI Codex CLI (`config.toml`), with opt-in `--probe`, cross-server shadowing detection, SHA-256 tool/prompt/resource pinning, and Ed25519 DSSE/in-toto signed envelopes.
 
 <details>
 <summary><strong>Live server probe (mcp-vet probe, --spec 2026-07-28, OAuth 2.1, --fuzz)</strong></summary>
@@ -998,7 +998,7 @@ In SARIF, TOLERATED and INFO map to level `note`.
 <details>
 <summary><strong>Security checks (SEC_*, added in 0.16.0)</strong></summary>
 
-`mcp-vet` runs three deterministic, zero-LLM security rules across `mcp-vet probe` (`tools/list` metadata and JSON Schemas), `mcp-vet plugin` (`skills/<name>/SKILL.md` and bundled server source), and static `mcp-vet` source scans (TS/JS/Python lines, string tokens, and `SKILL.md` files), anchored in the MCP [`2026-07-28` Security Best Practices](https://modelcontextprotocol.io/specification/2026-07-28/basic/security_best_practices).
+`mcp-vet` runs three deterministic, zero-LLM security rules across `mcp-vet probe` (`tools/list`, `prompts/list`, `resources/list`, and `resources/templates/list` metadata plus tool JSON Schemas), `mcp-vet plugin` (`skills/<name>/SKILL.md` and bundled server source), and static `mcp-vet` source scans (TS/JS/Python lines, string tokens, and `SKILL.md` files), anchored in the MCP [`2026-07-28` Security Best Practices](https://modelcontextprotocol.io/specification/2026-07-28/basic/security_best_practices).
 
 | ID | `probe` tier | `plugin` / scan tier | Fires when |
 | --- | --- | --- | --- |
@@ -1048,7 +1048,7 @@ npx @booyaka/mcp-vet audit --probe --pin .mcp-vet-pins.json
 npx @booyaka/mcp-vet audit --probe --verify-pins .mcp-vet-pins.json
 ```
 
-`mcp-vet audit` discovers MCP client configuration files across Claude Desktop, Cursor (`~/.cursor/mcp.json`), Claude Code (`.mcp.json` and `~/.claude.json`, including per-project `mcpServers`), VS Code (`.vscode/mcp.json` and user `mcp.json`, with JSONC comment/trailing-comma tolerance), Windsurf, and Gemini CLI (`~/.gemini/settings.json`), or audits explicit `--client-config <path>` files (repeatable). Use `--home` / `--cwd` (or `MCP_VET_HOME` / `MCP_VET_CWD`) to target alternate directories in CI or staging.
+`mcp-vet audit` discovers MCP client configuration files across Claude Desktop, Cursor (`~/.cursor/mcp.json`), Claude Code (`.mcp.json` and `~/.claude.json`, including per-project `mcpServers`), VS Code (`.vscode/mcp.json` and user `mcp.json`, with JSONC comment/trailing-comma tolerance), VS Code Insiders (`Code - Insiders/User/mcp.json` and `settings.json`, JSONC), Cline (`saoudrizwan.claude-dev/settings/cline_mcp_settings.json`), Roo Code (`rooveterinaryinc.roo-cline/settings/mcp_settings.json`), Windsurf, Gemini CLI (`~/.gemini/settings.json`), and OpenAI Codex CLI (`~/.codex/config.toml`, `<cwd>/.codex/config.toml`, and `CODEX_HOME/config.toml` via a zero-dependency targeted TOML `[mcp_servers.*]` parser), or audits explicit `--client-config <path>` files (repeatable). Use `--home` / `--cwd` (or `MCP_VET_HOME` / `MCP_VET_CWD`) to target alternate directories in CI or staging.
 
 By default, `audit` is strictly offline and never spawns configured `stdio` binaries or connects to remote endpoints. Missing config files are noted without failing; malformed JSON/JSONC emits a clear note on auto-discovery, and only unreadable or invalid explicit `--client-config` or lockfile paths exit `2`.
 
@@ -1059,7 +1059,7 @@ By default, `audit` is strictly offline and never spawns configured `stdio` bina
 | `SEC_CLIENT_INSECURE_URL` | `ERROR` / `WARN` | Remote HTTP/SSE server `url` uses plain `http://` (`ERROR`, loopback `localhost`/`127.0.0.1`/`[::1]` exempt) or an unsupported scheme (`WARN`) |
 | `SEC_CLIENT_SECRET_LITERAL` | `WARN` | Plaintext credential or API token stored directly in server `env`, `headers`, CLI `args` (`--token`, `--api-key`, known token prefixes), or URL `user:pass@`/`?token=` parameters instead of an environment variable reference. Secret values are redacted from terminal text, notes, `--json`, and `--sarif` |
 | `SEC_CROSS_SERVER_SHADOWING` | `ERROR` / `WARN` | Multi-server `--probe` correlation within a client config (and across user + workspace configs of the same client) detects duplicate tool names owned by different servers or override phrasing targeting another server's tool (`ERROR`), or cross-server tool name references (`WARN`) |
-| `SEC_TOOL_PIN_MISMATCH` | `ERROR` | `--verify-pins` detects SHA-256 canonical schema/description drift (`name`, `title`, `description`, `inputSchema`, `outputSchema`) or added/removed tools compared to the saved pin lockfile |
+| `SEC_TOOL_PIN_MISMATCH` | `ERROR` | `--verify-pins` detects SHA-256 canonical drift or added/removed tools, prompts (`name`, `title`, `description`, `arguments`), or resources/templates (`uri`, `uriTemplate`, `name`, `title`, `description`, `mimeType`) compared to the saved pin lockfile. Older v1 lockfiles omitting `prompts` or `resources` remain compatible without false positives |
 
 ### Worked `--probe --pin` and rug-pull verification example
 

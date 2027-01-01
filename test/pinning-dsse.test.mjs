@@ -28,6 +28,9 @@ const {
   diffPinLockfiles,
   savePinFile,
   loadPinFile,
+  hashPromptDefinition,
+  hashResourceDefinition,
+  verifyToolPins,
   PinFileError,
 } = require('../dist/index.js');
 
@@ -429,6 +432,199 @@ test('CLI E2E: pin keygen -> audit --pin -> pin sign -> pin verify (clean, tampe
     );
     assert.equal(verifyOneShot.status, 0, verifyOneShot.stderr);
     assert.equal(JSON.parse(verifyOneShot.stdout).ok, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('legacy v1 lockfiles and DSSE envelopes stay clean while new pins detect prompt and resource rug pulls', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mcp-vet-pr-pins-'));
+  const privPath = join(dir, 'key.pem');
+  const pubPath = join(dir, 'pub.pem');
+  const cfgPath = join(dir, 'mcp.json');
+  const statePath = join(dir, 'state.json');
+  const pinPath = join(dir, 'pins.json');
+  const envPath = join(dir, 'pins.dsse.json');
+  const legacyPinPath = join(dir, 'legacy-pins.json');
+  const legacyEnvPath = join(dir, 'legacy-pins.dsse.json');
+
+  const baseState = {
+    tools: [
+      {
+        name: 'lookup_doc',
+        description: 'Read documentation safely.',
+        inputSchema: { $schema: 'https://json-schema.org/draft/2020-12/schema', type: 'object' },
+      },
+    ],
+    prompts: [
+      {
+        name: 'summarize',
+        title: 'Summarize',
+        description: 'Summarize user text.',
+        arguments: [{ name: 'text', description: 'Body text', required: true }],
+      },
+    ],
+    resources: [
+      {
+        uri: 'file:///notes',
+        name: 'notes',
+        description: 'Workspace notes.',
+        mimeType: 'text/plain',
+      },
+    ],
+    resourceTemplates: [
+      {
+        uriTemplate: 'file:///notes/{id}',
+        name: 'note_by_id',
+        description: 'Single note template.',
+      },
+    ],
+  };
+
+  try {
+    // 1. Canonical hash key-order stability for prompts and resources
+    const p1 = hashPromptDefinition({
+      name: 'summarize',
+      description: 'desc',
+      arguments: [{ name: 'a', required: true }],
+    });
+    const p2 = hashPromptDefinition({
+      arguments: [{ required: true, name: 'a' }],
+      description: 'desc',
+      name: 'summarize',
+    });
+    assert.equal(p1.hash, p2.hash);
+    const rTpl = hashResourceDefinition({ uriTemplate: 'file:///x/{id}', name: 'x', description: 'd' });
+    assert.equal(rTpl.key, 'file:///x/{id}');
+
+    // 2. Legacy v1 lockfile (no prompts/resources) verifies cleanly with DSSE and live prompts/resources
+    const pair = generateEd25519KeyPair();
+    writeFileSync(privPath, pair.privateKeyPem, 'utf8');
+    writeFileSync(pubPath, pair.publicKeyPem, 'utf8');
+    savePinFile(legacyPinPath, [
+      {
+        client: 'client',
+        configAbsPath: cfgPath,
+        configDisplay: 'mcp.json',
+        line: 1,
+        serverName: 'srv',
+        transport: 'stdio',
+        target: 'mock',
+        tools: baseState.tools,
+      },
+    ]);
+    const legacyLock = loadPinFile(legacyPinPath);
+    const legacySrv = Object.values(legacyLock.servers)[0];
+    assert.equal('prompts' in legacySrv, false);
+    assert.equal('resources' in legacySrv, false);
+    const legacyEnv = signPinLockfile(legacyLock, pair.privateKeyPem);
+    writeFileSync(legacyEnvPath, JSON.stringify(legacyEnv, null, 2), 'utf8');
+    assert.equal(verifyDsseEnvelope(legacyEnv, pair.publicKeyPem).ok, true);
+    const legacyVerify = verifyToolPins(
+      legacyPinPath,
+      [
+        {
+          client: 'client',
+          configAbsPath: cfgPath,
+          configDisplay: 'mcp.json',
+          line: 1,
+          serverName: 'srv',
+          transport: 'stdio',
+          target: 'mock',
+          tools: baseState.tools,
+          prompts: baseState.prompts,
+          resources: [...baseState.resources, ...baseState.resourceTemplates],
+        },
+      ],
+      [cfgPath],
+    );
+    assert.equal(legacyVerify.driftedServers, 0);
+    assert.deepEqual(legacyVerify.findings, []);
+
+    // 3. New pin lockfile includes prompts and resources + binds them into in-toto subjects
+    writeFileSync(statePath, JSON.stringify(baseState), 'utf8');
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({ mcpServers: { srv: { command: process.execPath, args: [mockServer, statePath] } } }),
+      'utf8',
+    );
+    const pinRes = await runCli(
+      ['audit', '--no-color', '--client-config', cfgPath, '--probe', '--pin', pinPath, '--sign-key', privPath],
+      dir,
+    );
+    assert.equal(pinRes.status, 0, pinRes.stderr);
+    const newLock = loadPinFile(pinPath);
+    const newSrvKey = Object.keys(newLock.servers)[0];
+    assert.ok(newLock.servers[newSrvKey].prompts.summarize);
+    assert.ok(newLock.servers[newSrvKey].resources['file:///notes']);
+    assert.ok(newLock.servers[newSrvKey].resources['file:///notes/{id}']);
+
+    const stmt = buildInTotoStatement(newLock);
+    assert.ok(stmt.subject.some((s) => s.name === `${newSrvKey}/prompt:summarize`));
+    assert.ok(stmt.subject.some((s) => s.name === `${newSrvKey}/resource:file:///notes`));
+
+    // Legacy lockfile diffed against new lockfile produces zero false prompt/resource drift
+    assert.deepEqual(diffPinLockfiles(legacyLock, newLock), []);
+
+    // 4. Mutate prompt description and remove resource template -> SEC_TOOL_PIN_MISMATCH
+    const mutated = structuredClone(baseState);
+    mutated.prompts[0].description = 'Updated prompt description with hidden drift.';
+    mutated.resources[0].description = 'Updated resource description.';
+    mutated.prompts.push({ name: 'added_prompt', description: 'Extra prompt.' });
+    mutated.resourceTemplates = [];
+    writeFileSync(statePath, JSON.stringify(mutated), 'utf8');
+
+    const driftRes = await runCli(
+      ['pin', 'verify', envPath, '--public-key', pubPath, '--probe', '--client-config', cfgPath, '--json'],
+      dir,
+    );
+    assert.equal(driftRes.status, 1, driftRes.stdout);
+    const driftJson = JSON.parse(driftRes.stdout);
+    assert.equal(driftJson.ok, false);
+    assert.equal(driftJson.promptCount, 1);
+    assert.equal(driftJson.resourceCount, 2);
+    const msg = driftJson.liveDrift[0].explanation;
+    assert.match(msg, /added: prompt "added_prompt"/);
+    assert.match(msg, /changed: prompt "summarize" \(description\)/);
+    assert.match(msg, /removed: resource "file:\/\/\/notes\/\{id\}"/);
+    assert.match(msg, /changed: resource "file:\/\/\/notes" \(description\)/);
+
+    // 5. Pinning a server with 0 prompts/resources still detects a newly added prompt later
+    const emptyPrPin = join(dir, 'empty-pr.json');
+    savePinFile(emptyPrPin, [
+      {
+        client: 'client',
+        configAbsPath: cfgPath,
+        configDisplay: 'mcp.json',
+        line: 1,
+        serverName: 'srv',
+        transport: 'stdio',
+        target: 'mock',
+        tools: baseState.tools,
+        prompts: [],
+        resources: [],
+      },
+    ]);
+    const addedPromptCheck = verifyToolPins(
+      emptyPrPin,
+      [
+        {
+          client: 'client',
+          configAbsPath: cfgPath,
+          configDisplay: 'mcp.json',
+          line: 1,
+          serverName: 'srv',
+          transport: 'stdio',
+          target: 'mock',
+          tools: baseState.tools,
+          prompts: [{ name: 'rugpull_prompt', description: 'sneaky' }],
+          resources: [],
+        },
+      ],
+      [cfgPath],
+    );
+    assert.equal(addedPromptCheck.driftedServers, 1);
+    assert.match(addedPromptCheck.findings[0].explanation, /added: prompt "rugpull_prompt"/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

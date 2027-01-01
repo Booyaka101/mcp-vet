@@ -4,6 +4,21 @@ All notable changes to `mcp-vet` are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.22.0] - 2027-01-01
+
+### Added
+
+- Prompt and resource security scanning (`src/security.ts`, `src/probe.ts`, `src/index.ts`):
+  - Added `inspectPromptMetadata()` and `inspectResourceMetadata()` sharing `inspectTextSecurity()` via extracted `collectStringFields()` and `runMetadataSecurityChecks()` helpers to evaluate prompt `name`, `title`, `description`, and `arguments[]` entries plus resource/template `name`, `title`, `uri`/`uriTemplate`, and `description` with `SEC_HIDDEN_UNICODE`, `SEC_TOOL_POISONING`, and `SEC_SENSITIVE_PATH_EXFIL`.
+  - Added `prompts`, `promptCount`, `resources`, and `resourceCount` to `ProbeResult` (defaulting to `[]` / `0` on `-32601 Method not found` and HTTP 401/403 skips). `probeServer()` now performs best-effort `prompts/list`, `resources/list` (memoized and reused with `inspectProbeApps` so it is never sent twice), and `resources/templates/list` discovery under both `2025-11-25` and `2026-07-28`.
+- Additive prompt and resource pinning (`src/pinning.ts`, `src/client-audit.ts`, `src/pin-cli.ts`, `src/index.ts`):
+  - Kept `PinLockfile.schemaVersion: 1` and existing `tools` format unchanged so existing `.mcp-vet-pins.json` and `.mcp-vet-pins.dsse.json` lockfiles continue verifying with zero false positives.
+  - Added optional `prompts` and `resources` maps (keyed by prompt name and resource `uri` or `uriTemplate`), `hashPromptDefinition()`, `hashResourceDefinition()`, `extractCanonicalPrompt()`, `extractCanonicalResource()`, and additive in-toto subject bindings (`prompt:<name>`, `resource:<key>`), flagging added, removed, and mutated entries as `SEC_TOOL_PIN_MISMATCH`.
+  - Added `promptCount` and `resourceCount` to `ProbedServerSummary`, `signPinFile()`, and `mcp-vet pin sign/verify` output, plus `pinnedPrompts` and `pinnedResources` on `savePinFile()` and `ClientAuditResult.pinWritten`.
+- Expanded AI-client auto-discovery and zero-dependency Codex TOML parsing (`src/client-audit.ts`, `src/audit-cli.ts`):
+  - Extended `discoverClientConfigCandidates()` and `inferClientFromPath()` for OpenAI Codex CLI (`codex`: `~/.codex/config.toml`, `<cwd>/.codex/config.toml`, and `CODEX_HOME/config.toml` when no `homeDir` override is set), VS Code Insiders (`vscode-insiders`: `Code - Insiders/User/mcp.json` and `settings.json`, JSONC), Cline (`cline`: `saoudrizwan.claude-dev/settings/cline_mcp_settings.json`), and Roo Code (`roo-code`: `rooveterinaryinc.roo-cline/settings/mcp_settings.json`).
+  - Added `parseCodexMcpToml()` supporting `[mcp_servers.<name>]`, quoted names, `.env`, `.http_headers`, `.env_http_headers`, inline tables, dotted keys, multiline arrays/strings, `bearer_token_env_var`, `enabled = false`, `#` comments, and exact 1-indexed line numbers. Recognized token formats pasted into env-ref fields (`bearer_token_env_var`, `env_http_headers`) are flagged as `SEC_CLIENT_SECRET_LITERAL` and redacted.
+
 ## [0.21.2] - 2026-12-30
 
 ### Fixed

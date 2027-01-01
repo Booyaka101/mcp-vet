@@ -92,10 +92,16 @@ const PRESETS = {
   ],
 };
 
-function loadTools() {
-  if (arg in PRESETS) return PRESETS[arg];
+function loadState() {
+  if (arg in PRESETS) return { tools: PRESETS[arg] };
   const parsed = JSON.parse(readFileSync(arg, 'utf8'));
-  return Array.isArray(parsed) ? parsed : parsed.tools;
+  if (Array.isArray(parsed)) return { tools: parsed };
+  return {
+    tools: Array.isArray(parsed.tools) ? parsed.tools : [],
+    prompts: Array.isArray(parsed.prompts) ? parsed.prompts : undefined,
+    resources: Array.isArray(parsed.resources) ? parsed.resources : undefined,
+    resourceTemplates: Array.isArray(parsed.resourceTemplates) ? parsed.resourceTemplates : undefined,
+  };
 }
 
 const legacyInitOnly = arg === 'legacy-2025';
@@ -128,9 +134,30 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     return replyError(msg.id, -32002, 'Server not initialized');
   }
   if (msg.method === 'tools/list') {
+    const state = legacyInitOnly ? { tools: PRESETS.clean } : loadState();
     return reply(msg.id, {
       resultType: 'complete',
-      tools: legacyInitOnly ? PRESETS.clean : loadTools(),
+      tools: state.tools,
+      ttlMs: 60000,
+      cacheScope: 'private',
+    });
+  }
+  if (msg.method === 'prompts/list' && !legacyInitOnly) {
+    const state = loadState();
+    if (state.prompts === undefined) return replyError(msg.id, -32601, 'Method not found');
+    return reply(msg.id, { resultType: 'complete', prompts: state.prompts, ttlMs: 60000, cacheScope: 'private' });
+  }
+  if (msg.method === 'resources/list' && !legacyInitOnly) {
+    const state = loadState();
+    if (state.resources === undefined) return replyError(msg.id, -32601, 'Method not found');
+    return reply(msg.id, { resultType: 'complete', resources: state.resources, ttlMs: 60000, cacheScope: 'private' });
+  }
+  if (msg.method === 'resources/templates/list' && !legacyInitOnly) {
+    const state = loadState();
+    if (state.resourceTemplates === undefined) return replyError(msg.id, -32601, 'Method not found');
+    return reply(msg.id, {
+      resultType: 'complete',
+      resourceTemplates: state.resourceTemplates,
       ttlMs: 60000,
       cacheScope: 'private',
     });
