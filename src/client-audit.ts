@@ -465,6 +465,8 @@ function segKey(segments: string[]): string {
   return segments.join('\0');
 }
 
+const UNSAFE_TOML_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /**
  * Targeted zero-dependency TOML parser for OpenAI Codex CLI `config.toml`,
  * extracting `[mcp_servers.<name>]` tables (including quoted names, `.env`,
@@ -481,6 +483,19 @@ export function parseCodexMcpToml(raw: string): ParsedCodexMcpConfig {
   function fail(msg: string): never {
     throw new TomlParseError(`line ${line}: ${msg}`);
   }
+  const setSafeProp = (obj: Record<string, unknown>, key: string, value: unknown): void => {
+    if (UNSAFE_TOML_KEYS.has(key)) fail(`unsafe TOML key "${key}"`);
+    Object.defineProperty(obj, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  };
+  const getSafeOwn = (obj: Record<string, unknown>, key: string): unknown => {
+    if (UNSAFE_TOML_KEYS.has(key)) fail(`unsafe TOML key "${key}"`);
+    return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+  };
   const ch = (offset = 0) => text[pos + offset];
   const advance = (count = 1) => {
     for (let i = 0; i < count; i++) {
@@ -644,10 +659,16 @@ export function parseCodexMcpToml(raw: string): ParsedCodexMcpConfig {
         let cur = obj;
         for (let i = 0; i < kParts.length - 1; i++) {
           const seg = kParts[i];
-          if (!isPlainObject(cur[seg])) cur[seg] = {};
-          cur = cur[seg] as Record<string, unknown>;
+          const existing = getSafeOwn(cur, seg);
+          if (!isPlainObject(existing)) {
+            const nextObj: Record<string, unknown> = {};
+            setSafeProp(cur, seg, nextObj);
+            cur = nextObj;
+          } else {
+            cur = existing;
+          }
         }
-        cur[kParts[kParts.length - 1]] = val;
+        setSafeProp(cur, kParts[kParts.length - 1], val);
         if (inlineLineMap && childPrefix) {
           inlineLineMap.set(segKey(childPrefix), keyLine);
         }
@@ -680,9 +701,15 @@ export function parseCodexMcpToml(raw: string): ParsedCodexMcpConfig {
 
   const ensureServerEntry = (serverName: string, headerLine: number): Record<string, unknown> => {
     const srvKey = segKey(['mcp_servers', serverName]);
-    if (!servers[serverName]) servers[serverName] = {};
+    const existing = getSafeOwn(servers, serverName);
+    if (!isPlainObject(existing)) {
+      const created: Record<string, unknown> = {};
+      setSafeProp(servers, serverName, created);
+      if (!lines.has(srvKey)) lines.set(srvKey, headerLine);
+      return created;
+    }
     if (!lines.has(srvKey)) lines.set(srvKey, headerLine);
-    return servers[serverName];
+    return existing;
   };
 
   try {
@@ -738,15 +765,23 @@ export function parseCodexMcpToml(raw: string): ParsedCodexMcpConfig {
       let target: Record<string, unknown> = entry;
       for (let i = 2; i < fullPath.length - 1; i++) {
         const seg = fullPath[i];
-        if (target[seg] === undefined) target[seg] = {};
-        if (!isPlainObject(target[seg])) fail(`cannot redefine scalar "${seg}" as a table`);
-        target = target[seg] as Record<string, unknown>;
+        const existing = getSafeOwn(target, seg);
+        if (existing === undefined) {
+          const nextObj: Record<string, unknown> = {};
+          setSafeProp(target, seg, nextObj);
+          target = nextObj;
+        } else if (!isPlainObject(existing)) {
+          fail(`cannot redefine scalar "${seg}" as a table`);
+        } else {
+          target = existing;
+        }
       }
       const leaf = fullPath[fullPath.length - 1];
-      if (isPlainObject(value) && isPlainObject(target[leaf])) {
-        Object.assign(target[leaf] as Record<string, unknown>, value);
+      const existingLeaf = getSafeOwn(target, leaf);
+      if (isPlainObject(value) && isPlainObject(existingLeaf)) {
+        for (const [k, v] of Object.entries(value)) setSafeProp(existingLeaf, k, v);
       } else {
-        target[leaf] = value;
+        setSafeProp(target, leaf, value);
       }
       lines.set(segKey(fullPath), startLine);
     }

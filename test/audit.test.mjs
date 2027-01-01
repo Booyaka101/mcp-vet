@@ -1440,6 +1440,16 @@ test('parseCodexMcpToml parses quoted names, subtables, inline tables, comments,
 
   const bad = parseCodexMcpToml('[mcp_servers.bad\nurl = "https://example.com"');
   assert.ok(bad.error && /line 1/.test(bad.error));
+
+  for (const dangerous of [
+    '[mcp_servers.__proto__]\nurl = "https://example.com"',
+    '[mcp_servers.safe.env]\n__proto__ = "bad"',
+    '[mcp_servers.safe]\nenv = { constructor = "bad" }',
+  ]) {
+    const res = parseCodexMcpToml(dangerous);
+    assert.ok(res.error && /unsafe TOML key/i.test(res.error), dangerous);
+  }
+  assert.equal(({}).polluted, undefined);
 });
 
 test('audit discovers Codex TOML, VS Code Insiders JSONC, Cline, and Roo Code; handles redaction, enabled=false, bearer_token_env_var, and prompt/resource probing', async () => {
