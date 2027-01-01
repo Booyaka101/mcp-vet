@@ -459,10 +459,12 @@ export function reportProbeTerminal(result: ProbeResult, opts: TerminalOptions =
   const c = makeChalk(opts.color);
   const { findings } = result;
 
+  const promptNote = result.promptCount > 0 ? ` · ${result.promptCount} prompt(s)` : '';
+  const resourceNote = result.resourceCount > 0 ? ` · ${result.resourceCount} resource(s)` : '';
   console.log(
     c.bold(`mcp-vet probe`) +
       c.gray(
-        ` — ${result.target} · spec ${result.specVersion} · ${result.transport} · ${result.toolCount} tool(s) listed`,
+        ` — ${result.target} · spec ${result.specVersion} · ${result.transport} · ${result.toolCount} tool(s) listed${promptNote}${resourceNote}`,
       ),
   );
   for (const n of result.notes) console.log(c.gray(`  ${n}`));

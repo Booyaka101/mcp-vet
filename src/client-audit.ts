@@ -109,6 +109,8 @@ export interface ProbedServerSummary {
   transport: 'stdio' | 'http' | 'sse';
   target: string;
   toolCount: number;
+  promptCount: number;
+  resourceCount: number;
   ok: boolean;
   error?: string;
 }
@@ -120,8 +122,20 @@ export interface ClientAuditResult {
   findings: Finding[];
   notes: string[];
   probeEnabled: boolean;
-  pinWritten?: { path: string; updatedServers: number; pinnedTools: number };
+  pinWritten?: {
+    path: string;
+    updatedServers: number;
+    pinnedTools: number;
+    pinnedPrompts?: number;
+    pinnedResources?: number;
+  };
   pinVerified?: { path: string; verifiedServers: number; driftedServers: number };
+}
+
+export interface ParsedCodexMcpConfig {
+  servers: Record<string, Record<string, unknown>>;
+  lines: Map<string, number>;
+  error?: string;
 }
 
 interface CandidateConfig {
@@ -130,6 +144,7 @@ interface CandidateConfig {
   displayPath: string;
   explicit: boolean;
   jsoncAllowed: boolean;
+  tomlAllowed: boolean;
   optionalSettings: boolean;
 }
 
@@ -156,15 +171,41 @@ function formatDisplayPath(absPath: string, cwd: string, homeDir: string): strin
 
 function inferClientFromPath(filePath: string): string {
   const norm = toPosix(filePath).toLowerCase();
+  if (norm.includes('saoudrizwan.claude-dev/') || norm.endsWith('/cline_mcp_settings.json')) {
+    return 'cline';
+  }
+  if (norm.includes('rooveterinaryinc.roo-cline/')) return 'roo-code';
   if (norm.includes('claude_desktop_config.json')) return 'claude-desktop';
   if (norm.endsWith('/.claude.json') || norm.endsWith('/.mcp.json') || norm === '.mcp.json') {
     return 'claude-code';
   }
   if (norm.includes('.cursor/')) return 'cursor';
+  if (norm.includes('/code - insiders/user/')) return 'vscode-insiders';
   if (norm.includes('.vscode/') || norm.includes('/code/user/')) return 'vscode';
   if (norm.includes('windsurf/')) return 'windsurf';
   if (norm.includes('.gemini/')) return 'gemini-cli';
+  if (norm.includes('.codex/') || norm.endsWith('/codex/config.toml') || norm.endsWith('/config.toml')) {
+    return 'codex';
+  }
   return 'client';
+}
+
+function isCodexTomlPath(filePath: string): boolean {
+  return path.extname(filePath).toLowerCase() === '.toml';
+}
+
+function vscodeUserConfigDir(
+  productName: 'Code' | 'Code - Insiders',
+  platform: NodeJS.Platform,
+  homeDir: string,
+  appData: string,
+  xdgConfig: string,
+): string {
+  if (platform === 'darwin') {
+    return path.join(homeDir, 'Library', 'Application Support', productName, 'User');
+  }
+  if (platform === 'win32') return path.join(appData, productName, 'User');
+  return path.join(xdgConfig, productName, 'User');
 }
 
 function isVscodeJsoncPath(filePath: string): boolean {
@@ -269,6 +310,7 @@ export function discoverClientConfigCandidates(opts: {
         displayPath: formatDisplayPath(absPath, cwd, homeDir),
         explicit: true,
         jsoncAllowed: isVscodeJsoncPath(absPath),
+        tomlAllowed: isCodexTomlPath(absPath),
         optionalSettings: false,
       });
     }
@@ -282,7 +324,13 @@ export function discoverClientConfigCandidates(opts: {
     ? path.join(homeDir, '.config')
     : process.env.XDG_CONFIG_HOME || path.join(homeDir, '.config');
 
-  const rawList: { client: string; absPath: string; jsoncAllowed?: boolean; optionalSettings?: boolean }[] = [];
+  const rawList: {
+    client: string;
+    absPath: string;
+    jsoncAllowed?: boolean;
+    tomlAllowed?: boolean;
+    optionalSettings?: boolean;
+  }[] = [];
 
   // Claude Desktop
   if (platform === 'darwin') {
@@ -325,12 +373,8 @@ export function discoverClientConfigCandidates(opts: {
     { client: 'vscode', absPath: path.join(cwd, '.vscode', 'mcp.json'), jsoncAllowed: true },
     { client: 'vscode', absPath: path.join(homeDir, '.vscode', 'mcp.json'), jsoncAllowed: true },
   );
-  const vscodeUserDir =
-    platform === 'darwin'
-      ? path.join(homeDir, 'Library', 'Application Support', 'Code', 'User')
-      : platform === 'win32'
-        ? path.join(appData, 'Code', 'User')
-        : path.join(xdgConfig, 'Code', 'User');
+  const vscodeUserDir = vscodeUserConfigDir('Code', platform, homeDir, appData, xdgConfig);
+  const vscodeInsidersUserDir = vscodeUserConfigDir('Code - Insiders', platform, homeDir, appData, xdgConfig);
   rawList.push(
     { client: 'vscode', absPath: path.join(vscodeUserDir, 'mcp.json'), jsoncAllowed: true },
     {
@@ -339,7 +383,28 @@ export function discoverClientConfigCandidates(opts: {
       jsoncAllowed: true,
       optionalSettings: true,
     },
+    { client: 'vscode-insiders', absPath: path.join(vscodeInsidersUserDir, 'mcp.json'), jsoncAllowed: true },
+    {
+      client: 'vscode-insiders',
+      absPath: path.join(vscodeInsidersUserDir, 'settings.json'),
+      jsoncAllowed: true,
+      optionalSettings: true,
+    },
   );
+
+  // Cline and Roo Code (VS Code and VS Code Insiders globalStorage)
+  for (const userDir of [vscodeUserDir, vscodeInsidersUserDir]) {
+    rawList.push(
+      {
+        client: 'cline',
+        absPath: path.join(userDir, 'globalStorage', 'saoudrizwan.claude-dev', 'settings', 'cline_mcp_settings.json'),
+      },
+      {
+        client: 'roo-code',
+        absPath: path.join(userDir, 'globalStorage', 'rooveterinaryinc.roo-cline', 'settings', 'mcp_settings.json'),
+      },
+    );
+  }
 
   // Windsurf (user + workspace)
   rawList.push(
@@ -361,6 +426,19 @@ export function discoverClientConfigCandidates(opts: {
     },
   );
 
+  // OpenAI Codex CLI (CODEX_HOME when no homeDir override, user ~/.codex, workspace .codex)
+  if (!hasHomeOverride && process.env.CODEX_HOME) {
+    rawList.push({
+      client: 'codex',
+      absPath: path.join(path.resolve(process.env.CODEX_HOME), 'config.toml'),
+      tomlAllowed: true,
+    });
+  }
+  rawList.push(
+    { client: 'codex', absPath: path.join(homeDir, '.codex', 'config.toml'), tomlAllowed: true },
+    { client: 'codex', absPath: path.join(cwd, '.codex', 'config.toml'), tomlAllowed: true },
+  );
+
   const seen = new Set<string>();
   const candidates: CandidateConfig[] = [];
   for (const item of rawList) {
@@ -374,10 +452,312 @@ export function discoverClientConfigCandidates(opts: {
       displayPath: formatDisplayPath(absPath, cwd, homeDir),
       explicit: false,
       jsoncAllowed: Boolean(item.jsoncAllowed),
+      tomlAllowed: Boolean(item.tomlAllowed),
       optionalSettings: Boolean(item.optionalSettings),
     });
   }
   return { candidates, homeDir, cwd, platform };
+}
+
+class TomlParseError extends Error {}
+
+function segKey(segments: string[]): string {
+  return segments.join('\0');
+}
+
+/**
+ * Targeted zero-dependency TOML parser for OpenAI Codex CLI `config.toml`,
+ * extracting `[mcp_servers.<name>]` tables (including quoted names, `.env`,
+ * `.http_headers`, `.env_http_headers`, inline tables, dotted keys, multiline
+ * arrays/strings, and `#` comments) with exact 1-indexed line numbers.
+ */
+export function parseCodexMcpToml(raw: string): ParsedCodexMcpConfig {
+  const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+  const servers: Record<string, Record<string, unknown>> = {};
+  const lines = new Map<string, number>();
+  let pos = 0;
+  let line = 1;
+
+  function fail(msg: string): never {
+    throw new TomlParseError(`line ${line}: ${msg}`);
+  }
+  const ch = (offset = 0) => text[pos + offset];
+  const advance = (count = 1) => {
+    for (let i = 0; i < count; i++) {
+      if (text[pos] === '\n') line++;
+      pos++;
+    }
+  };
+  const skipInlineWs = () => {
+    while (pos < text.length && (text[pos] === ' ' || text[pos] === '\t')) pos++;
+  };
+  const skipComment = () => {
+    if (text[pos] === '#') {
+      while (pos < text.length && text[pos] !== '\n' && text[pos] !== '\r') pos++;
+    }
+  };
+  const skipWsCommentsNewlines = () => {
+    while (pos < text.length) {
+      const c = text[pos];
+      if (c === ' ' || c === '\t' || c === '\r') pos++;
+      else if (c === '\n') {
+        line++;
+        pos++;
+      } else if (c === '#') skipComment();
+      else break;
+    }
+  };
+  const skipToLineEnd = () => {
+    skipInlineWs();
+    skipComment();
+    if (pos >= text.length) return;
+    if (text[pos] === '\r') pos++;
+    if (text[pos] === '\n') {
+      line++;
+      pos++;
+      return;
+    }
+    fail(`unexpected trailing character "${text[pos]}"`);
+  };
+
+  const readEscape = (): string => {
+    const esc = text[pos];
+    if (esc === undefined) fail('unterminated escape sequence');
+    advance();
+    switch (esc) {
+      case 'b': return '\b';
+      case 't': return '\t';
+      case 'n': return '\n';
+      case 'f': return '\f';
+      case 'r': return '\r';
+      case '"': return '"';
+      case '\\': return '\\';
+      case 'u':
+      case 'U': {
+        const len = esc === 'u' ? 4 : 8;
+        const hex = text.slice(pos, pos + len);
+        if (hex.length < len || !/^[0-9a-fA-F]+$/.test(hex)) fail(`invalid unicode escape \\${esc}${hex}`);
+        const cp = parseInt(hex, 16);
+        if (cp > 0x10ffff) fail(`unicode code point out of range: \\${esc}${hex}`);
+        advance(len);
+        return String.fromCodePoint(cp);
+      }
+      default:
+        fail(`unsupported escape sequence \\${esc}`);
+    }
+  };
+
+  const readQuotedString = (quote: '"' | "'", multiline: boolean): string => {
+    const allowEscapes = quote === '"';
+    const delim = multiline ? quote.repeat(3) : quote;
+    let out = '';
+    advance(delim.length);
+    if (multiline) {
+      if (text[pos] === '\r' && text[pos + 1] === '\n') advance(2);
+      else if (text[pos] === '\n') advance(1);
+    }
+    while (pos < text.length) {
+      if (text.startsWith(delim, pos)) {
+        advance(delim.length);
+        return out;
+      }
+      const c = text[pos];
+      if (!multiline && (c === '\n' || c === '\r')) {
+        fail(allowEscapes ? 'unterminated basic string' : 'unterminated literal string');
+      }
+      if (allowEscapes && c === '\\') {
+        advance(1);
+        if (multiline && (text[pos] === ' ' || text[pos] === '\t' || text[pos] === '\r' || text[pos] === '\n')) {
+          let sawNl = false;
+          while (pos < text.length && (text[pos] === ' ' || text[pos] === '\t' || text[pos] === '\r' || text[pos] === '\n')) {
+            if (text[pos] === '\n') sawNl = true;
+            advance(1);
+          }
+          if (!sawNl) fail('invalid line-ending backslash in multiline string');
+          continue;
+        }
+        out += readEscape();
+        continue;
+      }
+      out += c;
+      advance(1);
+    }
+    fail(`unterminated ${multiline ? 'multiline ' : ''}${allowEscapes ? 'basic' : 'literal'} string`);
+  };
+
+  const readKeySegment = (): string => {
+    skipInlineWs();
+    if (text[pos] === '"') return readQuotedString('"', false);
+    if (text[pos] === "'") return readQuotedString("'", false);
+    const start = pos;
+    while (pos < text.length && /[A-Za-z0-9_-]/.test(text[pos])) pos++;
+    if (pos === start) fail(`expected TOML key, got "${text[pos] ?? 'EOF'}"`);
+    return text.slice(start, pos);
+  };
+
+  const readDottedKey = (): string[] => {
+    const parts = [readKeySegment()];
+    while (true) {
+      skipInlineWs();
+      if (text[pos] !== '.') break;
+      pos++;
+      parts.push(readKeySegment());
+    }
+    return parts;
+  };
+
+  const readValue = (inlineLineMap?: Map<string, number>, prefix?: string[]): unknown => {
+    skipInlineWs();
+    const c = ch();
+    if (c === undefined) fail('expected TOML value');
+    if (c === '"' || c === "'") return readQuotedString(c, text.startsWith(c.repeat(3), pos));
+    if (c === '[') {
+      advance(1);
+      const arr: unknown[] = [];
+      skipWsCommentsNewlines();
+      while (pos < text.length && text[pos] !== ']') {
+        arr.push(readValue());
+        skipWsCommentsNewlines();
+        if (text[pos] === ',') {
+          advance(1);
+          skipWsCommentsNewlines();
+        } else if (text[pos] !== ']') {
+          fail('expected "," or "]" in array');
+        }
+      }
+      if (text[pos] !== ']') fail('unterminated array');
+      advance(1);
+      return arr;
+    }
+    if (c === '{') {
+      advance(1);
+      const obj: Record<string, unknown> = {};
+      skipInlineWs();
+      while (pos < text.length && text[pos] !== '}') {
+        const keyLine = line;
+        const kParts = readDottedKey();
+        skipInlineWs();
+        if (text[pos] !== '=') fail('expected "=" in inline table');
+        advance(1);
+        const childPrefix = prefix ? [...prefix, ...kParts] : undefined;
+        const val = readValue(inlineLineMap, childPrefix);
+        let cur = obj;
+        for (let i = 0; i < kParts.length - 1; i++) {
+          const seg = kParts[i];
+          if (!isPlainObject(cur[seg])) cur[seg] = {};
+          cur = cur[seg] as Record<string, unknown>;
+        }
+        cur[kParts[kParts.length - 1]] = val;
+        if (inlineLineMap && childPrefix) {
+          inlineLineMap.set(segKey(childPrefix), keyLine);
+        }
+        skipInlineWs();
+        if (text[pos] === ',') {
+          advance(1);
+          skipInlineWs();
+        } else if (text[pos] !== '}') {
+          fail('expected "," or "}" in inline table');
+        }
+      }
+      if (text[pos] !== '}') fail('unterminated inline table');
+      advance(1);
+      return obj;
+    }
+    const start = pos;
+    while (pos < text.length && !/[\r\n#,\]{}]/.test(text[pos])) pos++;
+    const token = text.slice(start, pos).trim();
+    if (!token) fail('empty TOML value');
+    if (token === 'true') return true;
+    if (token === 'false') return false;
+    if (/^[+-]?(?:\d[\d_]*)(?:\.\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?$/.test(token)) {
+      return Number(token.replace(/_/g, ''));
+    }
+    return token;
+  };
+
+  let activeTable: string[] = [];
+  const seenKeysByTable = new Map<string, Set<string>>();
+
+  const ensureServerEntry = (serverName: string, headerLine: number): Record<string, unknown> => {
+    const srvKey = segKey(['mcp_servers', serverName]);
+    if (!servers[serverName]) servers[serverName] = {};
+    if (!lines.has(srvKey)) lines.set(srvKey, headerLine);
+    return servers[serverName];
+  };
+
+  try {
+    while (pos < text.length) {
+      skipWsCommentsNewlines();
+      if (pos >= text.length) break;
+      const startLine = line;
+      if (text[pos] === '[') {
+        const isArrayTable = text[pos + 1] === '[';
+        advance(isArrayTable ? 2 : 1);
+        const header = readDottedKey();
+        skipInlineWs();
+        if (isArrayTable) {
+          if (!text.startsWith(']]', pos)) fail('unterminated array table header');
+          advance(2);
+          activeTable = [];
+        } else {
+          if (text[pos] !== ']') fail('unterminated table header');
+          advance(1);
+          activeTable = header;
+          if (activeTable[0] === 'mcp_servers' && activeTable.length >= 2) {
+            ensureServerEntry(activeTable[1], startLine);
+          }
+        }
+        skipToLineEnd();
+        continue;
+      }
+
+      const keyParts = readDottedKey();
+      skipInlineWs();
+      if (text[pos] !== '=') fail('expected "=" after key');
+      advance(1);
+
+      const fullPath = [...activeTable, ...keyParts];
+      const inMcpServers = fullPath[0] === 'mcp_servers' && fullPath.length >= 3;
+      const value = readValue(inMcpServers ? lines : undefined, inMcpServers ? fullPath : undefined);
+      skipToLineEnd();
+
+      if (!inMcpServers) continue;
+
+      const tableKey = segKey(activeTable);
+      let seenInTable = seenKeysByTable.get(tableKey);
+      if (!seenInTable) {
+        seenInTable = new Set<string>();
+        seenKeysByTable.set(tableKey, seenInTable);
+      }
+      const keyId = segKey(keyParts);
+      if (seenInTable.has(keyId)) fail(`duplicate key "${keyParts.join('.')}"`);
+      seenInTable.add(keyId);
+
+      const serverName = fullPath[1];
+      const entry = ensureServerEntry(serverName, startLine);
+      let target: Record<string, unknown> = entry;
+      for (let i = 2; i < fullPath.length - 1; i++) {
+        const seg = fullPath[i];
+        if (target[seg] === undefined) target[seg] = {};
+        if (!isPlainObject(target[seg])) fail(`cannot redefine scalar "${seg}" as a table`);
+        target = target[seg] as Record<string, unknown>;
+      }
+      const leaf = fullPath[fullPath.length - 1];
+      if (isPlainObject(value) && isPlainObject(target[leaf])) {
+        Object.assign(target[leaf] as Record<string, unknown>, value);
+      } else {
+        target[leaf] = value;
+      }
+      lines.set(segKey(fullPath), startLine);
+    }
+  } catch (err) {
+    if (err instanceof TomlParseError) {
+      return { servers, lines, error: err.message };
+    }
+    throw err;
+  }
+
+  return { servers, lines };
 }
 
 interface ExtractedServerMap {
@@ -437,7 +817,13 @@ function resolveWorkspacePlaceholders(
 function projectRootForConfig(absConfigPath: string, fallbackCwd: string): string {
   const dir = path.dirname(absConfigPath);
   const base = path.basename(dir).toLowerCase();
-  if (base === '.vscode' || base === '.cursor' || base === '.windsurf' || base === '.gemini') {
+  if (
+    base === '.vscode' ||
+    base === '.cursor' ||
+    base === '.windsurf' ||
+    base === '.gemini' ||
+    base === '.codex'
+  ) {
     return path.dirname(dir);
   }
   if (path.basename(absConfigPath) === '.mcp.json') return dir;
@@ -642,6 +1028,23 @@ function buildProbeTarget(
   };
 }
 
+function locateEntryLine(
+  raw: string,
+  segments: string[],
+  tomlLines?: Map<string, number>,
+): { line: number; col?: number } {
+  if (tomlLines) {
+    const exact = tomlLines.get(segKey(segments));
+    if (exact !== undefined) return { line: exact };
+    for (let len = segments.length - 1; len >= 1; len--) {
+      const parent = tomlLines.get(segKey(segments.slice(0, len)));
+      if (parent !== undefined) return { line: parent };
+    }
+    return { line: 1 };
+  }
+  return locateKey(raw, segments);
+}
+
 function singleRedactedLine(lines: string[], line: number, secrets: Set<string>): string {
   const raw = lines[line - 1] ?? '';
   return `${line}: ${redactSecretsInText(raw.trim(), secrets)}`;
@@ -761,39 +1164,56 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
       continue;
     }
 
-    let doc: unknown;
-    try {
-      doc = JSON.parse(clean);
-    } catch (jsonErr) {
-      if (cand.jsoncAllowed) {
-        try {
-          doc = JSON.parse(stripJsonc(clean));
-        } catch (jsoncErr) {
-          recordConfigError(
-            cand,
-            true,
-            `malformed JSON in ${cand.displayPath}: ${(jsoncErr as Error).message}`,
-          );
-          continue;
-        }
-      } else {
+    let maps: ExtractedServerMap[];
+    let tomlLines: Map<string, number> | undefined;
+
+    if (cand.tomlAllowed) {
+      const parsedToml = parseCodexMcpToml(clean);
+      if (parsedToml.error) {
         recordConfigError(
           cand,
           true,
-          `malformed JSON in ${cand.displayPath}: ${(jsonErr as Error).message}`,
+          `malformed TOML in ${cand.displayPath}: ${parsedToml.error}`,
         );
         continue;
       }
-    }
+      tomlLines = parsedToml.lines;
+      maps = [{ segments: ['mcp_servers'], servers: parsedToml.servers }];
+    } else {
+      let doc: unknown;
+      try {
+        doc = JSON.parse(clean);
+      } catch (jsonErr) {
+        if (cand.jsoncAllowed) {
+          try {
+            doc = JSON.parse(stripJsonc(clean));
+          } catch (jsoncErr) {
+            recordConfigError(
+              cand,
+              true,
+              `malformed JSON in ${cand.displayPath}: ${(jsoncErr as Error).message}`,
+            );
+            continue;
+          }
+        } else {
+          recordConfigError(
+            cand,
+            true,
+            `malformed JSON in ${cand.displayPath}: ${(jsonErr as Error).message}`,
+          );
+          continue;
+        }
+      }
 
-    if (!isPlainObject(doc)) {
-      recordConfigError(cand, true, `unexpected JSON root in ${cand.displayPath} (expected object)`);
-      continue;
+      if (!isPlainObject(doc)) {
+        recordConfigError(cand, true, `unexpected JSON root in ${cand.displayPath} (expected object)`);
+        continue;
+      }
+      maps = extractServerMaps(doc);
     }
 
     auditedConfigAbsPaths.push(cand.absPath);
     const lines = clean.split(/\r?\n/);
-    const maps = extractServerMaps(doc);
     let configServerCount = 0;
 
     // Collect secrets across this config first so multi-line snippets never leak adjacent secrets.
@@ -815,7 +1235,16 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
           continue;
         }
         const envRec = toStringRecord(rawEntry.env);
-        const headersRec = toStringRecord(rawEntry.headers);
+        const directHeadersRec = toStringRecord(rawEntry.headers);
+        const httpHeadersRec = toStringRecord(rawEntry.http_headers);
+        const envHttpHeadersRec = toStringRecord(rawEntry.env_http_headers);
+        const mergedHeaders: Record<string, string> = {};
+        if (directHeadersRec) Object.assign(mergedHeaders, directHeadersRec);
+        if (httpHeadersRec) Object.assign(mergedHeaders, httpHeadersRec);
+        const headersRec =
+          directHeadersRec || httpHeadersRec || envHttpHeadersRec || typeof rawEntry.bearer_token_env_var === 'string'
+            ? mergedHeaders
+            : undefined;
         const command = typeof rawEntry.command === 'string' && rawEntry.command.trim() ? rawEntry.command : undefined;
         const args = Array.isArray(rawEntry.args)
           ? rawEntry.args.filter((a): a is string => typeof a === 'string')
@@ -831,55 +1260,66 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
         const rawUrl = urlField ? (rawEntry[urlField] as string) : undefined;
         const declaredType = typeof rawEntry.type === 'string' ? rawEntry.type.toLowerCase() : '';
 
-        for (const [section, rec] of [
-          ['env', envRec],
-          ['headers', headersRec],
+        const recordPendingSecrets = (
+          section: 'env' | 'headers' | 'args' | 'url',
+          key: string,
+          segments: string[],
+          det: { confidence: 'high' | 'medium'; reason: string; secrets: string[] },
+        ) => {
+          for (const s of det.secrets) {
+            configSecrets.add(s);
+            knownSecrets.add(s);
+          }
+          pendingSecrets.push({ serverName, section, key, segments, detection: det });
+        };
+
+        for (const [section, segName, rec] of [
+          ['env', 'env', envRec],
+          ['headers', 'headers', directHeadersRec],
+          ['headers', 'http_headers', httpHeadersRec],
         ] as const) {
           if (!rec) continue;
           for (const [k, v] of Object.entries(rec)) {
             const det = detectConfigSecretLiteral(k, v);
-            if (!det) continue;
-            for (const s of det.secrets) {
-              configSecrets.add(s);
-              knownSecrets.add(s);
+            if (det) recordPendingSecrets(section, k, [...entrySegments, segName, k], det);
+          }
+        }
+        if (envHttpHeadersRec) {
+          for (const [k, v] of Object.entries(envHttpHeadersRec)) {
+            const trimmed = v.trim();
+            if (ENV_IDENTIFIER_RE.test(trimmed)) {
+              mergedHeaders[k] = `env:${trimmed}`;
+            } else {
+              const det = detectConfigSecretLiteral(k, v);
+              if (det) recordPendingSecrets('headers', k, [...entrySegments, 'env_http_headers', k], det);
             }
-            pendingSecrets.push({
-              serverName,
-              section,
-              key: k,
-              segments: [...entrySegments, section, k],
-              detection: det,
-            });
+          }
+        }
+        if (typeof rawEntry.bearer_token_env_var === 'string' && rawEntry.bearer_token_env_var.trim()) {
+          const bearerVar = rawEntry.bearer_token_env_var.trim();
+          if (ENV_IDENTIFIER_RE.test(bearerVar)) {
+            const hasAuth = Object.keys(mergedHeaders).some((k) => k.toLowerCase() === 'authorization');
+            if (!hasAuth) mergedHeaders.Authorization = `Bearer env:${bearerVar}`;
+          } else {
+            const det = detectConfigSecretLiteral('bearer_token_env_var', rawEntry.bearer_token_env_var);
+            if (det) {
+              recordPendingSecrets(
+                'headers',
+                'bearer_token_env_var',
+                [...entrySegments, 'bearer_token_env_var'],
+                det,
+              );
+            }
           }
         }
         if (args.length > 0) {
           for (const argDet of detectArgsSecretLiterals(args)) {
-            for (const s of argDet.secrets) {
-              configSecrets.add(s);
-              knownSecrets.add(s);
-            }
-            pendingSecrets.push({
-              serverName,
-              section: 'args',
-              key: argDet.key,
-              segments: [...entrySegments, 'args'],
-              detection: argDet,
-            });
+            recordPendingSecrets('args', argDet.key, [...entrySegments, 'args'], argDet);
           }
         }
         if (rawUrl && urlField) {
           for (const urlDet of detectUrlSecretLiterals(rawUrl)) {
-            for (const s of urlDet.secrets) {
-              configSecrets.add(s);
-              knownSecrets.add(s);
-            }
-            pendingSecrets.push({
-              serverName,
-              section: 'url',
-              key: urlDet.key,
-              segments: [...entrySegments, urlField],
-              detection: urlDet,
-            });
+            recordPendingSecrets('url', urlDet.key, [...entrySegments, urlField], urlDet);
           }
         }
 
@@ -888,8 +1328,8 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
           continue;
         }
 
-        const loc = locateKey(clean, entrySegments);
-        const disabled = rawEntry.disabled === true;
+        const loc = locateEntryLine(clean, entrySegments, tomlLines);
+        const disabled = rawEntry.disabled === true || rawEntry.enabled === false;
         configServerCount++;
 
         if (command) {
@@ -934,7 +1374,7 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
           if (securityActive && isRuleEnabled('SEC_CLIENT_INSECURE_URL')) {
             const urlIssue = remoteUrlIssue(rawUrl);
             if (urlIssue !== null) {
-              const urlLoc = locateKey(clean, [...entrySegments, urlField]);
+              const urlLoc = locateEntryLine(clean, [...entrySegments, urlField], tomlLines);
               const meta = AUDIT_RULES.SEC_CLIENT_INSECURE_URL;
               findings.push({
                 file: cand.displayPath,
@@ -964,7 +1404,7 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
       if (isRuleEnabled('SEC_CLIENT_SECRET_LITERAL')) {
         const secMeta = AUDIT_RULES.SEC_CLIENT_SECRET_LITERAL;
         for (const item of pendingSecrets) {
-          const loc = locateKey(clean, item.segments);
+          const loc = locateEntryLine(clean, item.segments, tomlLines);
           findings.push({
             file: cand.displayPath,
             line: loc.line,
@@ -1079,6 +1519,8 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
         transport: s.transport,
         target: s.redactedTarget,
         tools: [],
+        prompts: [],
+        resources: [],
         probeFailed: true,
       });
     }
@@ -1107,11 +1549,16 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
         transport: s.transport,
         target: safeTarget,
         toolCount: probeRes.toolCount,
+        promptCount: probeRes.promptCount,
+        resourceCount: probeRes.resourceCount,
         ok: true,
       });
+      const extraNoteParts: string[] = [];
+      if (probeRes.promptCount > 0) extraNoteParts.push(`${probeRes.promptCount} prompt(s)`);
+      if (probeRes.resourceCount > 0) extraNoteParts.push(`${probeRes.resourceCount} resource(s)`);
       notes.push(
         redactSecretsInText(
-          `probed "${s.serverName}" (${s.configFile}): ${probeRes.toolCount} tool(s) listed`,
+          `probed "${s.serverName}" (${s.configFile}): ${probeRes.toolCount} tool(s) listed${extraNoteParts.length > 0 ? `, ${extraNoteParts.join(', ')}` : ''}`,
           knownSecrets,
         ),
       );
@@ -1162,6 +1609,8 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
         transport: s.transport,
         target: safeTarget,
         tools: probeRes.tools,
+        prompts: probeRes.prompts,
+        resources: probeRes.resources,
       });
     } catch (err) {
       const msg = redactSecretsInText(
@@ -1176,6 +1625,8 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
         transport: s.transport,
         target: safeTarget,
         toolCount: 0,
+        promptCount: 0,
+        resourceCount: 0,
         ok: false,
         error: msg,
       });
@@ -1194,6 +1645,8 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
         transport: s.transport,
         target: safeTarget,
         tools: [],
+        prompts: [],
+        resources: [],
         probeFailed: true,
       });
     }
@@ -1232,9 +1685,16 @@ export async function auditClients(opts: ClientAuditOptions = {}): Promise<Clien
         path: saved.path,
         updatedServers: saved.updatedServers,
         pinnedTools: saved.pinnedTools,
+        pinnedPrompts: saved.pinnedPrompts,
+        pinnedResources: saved.pinnedResources,
       };
+      const pinCounts = [
+        `${saved.pinnedTools} tool(s)`,
+        ...(saved.pinnedPrompts > 0 ? [`${saved.pinnedPrompts} prompt(s)`] : []),
+        ...(saved.pinnedResources > 0 ? [`${saved.pinnedResources} resource(s)`] : []),
+      ];
       notes.push(
-        `wrote pin lockfile ${saved.path} (${saved.updatedServers} server(s), ${saved.pinnedTools} tool(s))`,
+        `wrote pin lockfile ${saved.path} (${saved.updatedServers} server(s), ${pinCounts.join(', ')})`,
       );
       if (opts.signKeyPem) {
         const signed = signPinFile(saved.path, opts.signKeyPem);

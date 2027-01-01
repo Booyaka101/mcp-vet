@@ -27,6 +27,13 @@ function fail(msg: string): never {
   process.exit(2);
 }
 
+function formatCounts(toolCount: number, promptCount: number, resourceCount: number): string {
+  const parts = [`${toolCount} tool(s)`];
+  if (promptCount > 0) parts.push(`${promptCount} prompt(s)`);
+  if (resourceCount > 0) parts.push(`${resourceCount} resource(s)`);
+  return parts.join(', ');
+}
+
 function readPemFile(filePath: string, label: string): string {
   const abs = path.resolve(filePath);
   try {
@@ -110,6 +117,8 @@ export async function runPinCli(argv: string[]): Promise<number> {
                 keyId: res.keyId,
                 serverCount: res.serverCount,
                 toolCount: res.toolCount,
+                promptCount: res.promptCount,
+                resourceCount: res.resourceCount,
               },
               null,
               2,
@@ -117,7 +126,7 @@ export async function runPinCli(argv: string[]): Promise<number> {
           );
         } else {
           console.log(
-            `mcp-vet pin sign: wrote DSSE/in-toto Ed25519 envelope to ${res.path} (${res.serverCount} server(s), ${res.toolCount} tool(s))`,
+            `mcp-vet pin sign: wrote DSSE/in-toto Ed25519 envelope to ${res.path} (${res.serverCount} server(s), ${formatCounts(res.toolCount, res.promptCount, res.resourceCount)})`,
           );
           console.log(`  keyId: ${res.keyId}`);
         }
@@ -192,8 +201,12 @@ export async function runPinCli(argv: string[]): Promise<number> {
 
         const serverCount = Object.keys(res.lockfile.servers).length;
         let toolCount = 0;
+        let promptCount = 0;
+        let resourceCount = 0;
         for (const s of Object.values(res.lockfile.servers)) {
           toolCount += Object.keys(s.tools ?? {}).length;
+          promptCount += s.prompts && typeof s.prompts === 'object' ? Object.keys(s.prompts).length : 0;
+          resourceCount += s.resources && typeof s.resources === 'object' ? Object.keys(s.resources).length : 0;
         }
 
         // Optional offline lockfile diff
@@ -248,6 +261,8 @@ export async function runPinCli(argv: string[]): Promise<number> {
                 predicateType: res.statement.predicateType,
                 serverCount,
                 toolCount,
+                promptCount,
+                resourceCount,
                 ...(opts.compare ? { compareDrift: compareDiffs } : {}),
                 ...(opts.probe ? { liveDrift: liveFindings } : {}),
               },
@@ -257,14 +272,14 @@ export async function runPinCli(argv: string[]): Promise<number> {
           );
         } else if (!hasDrift) {
           console.log(
-            `mcp-vet pin verify: OK - valid DSSE/in-toto Ed25519 signature (${serverCount} server(s), ${toolCount} tool(s))`,
+            `mcp-vet pin verify: OK - valid DSSE/in-toto Ed25519 signature (${serverCount} server(s), ${formatCounts(toolCount, promptCount, resourceCount)})`,
           );
           console.log(`  keyId: ${res.keyId}`);
           if (opts.compare) console.log(`  compare: 0 drifted tool(s) against ${opts.compare}`);
           if (opts.probe) console.log(`  live probe: 0 drifted tool(s)`);
         } else {
           console.error(
-            `mcp-vet pin verify: FAILED [SCHEMA_DRIFT] - signature valid (${res.keyId}), but tool schemas drifted:`,
+            `mcp-vet pin verify: FAILED [SCHEMA_DRIFT] - signature valid (${res.keyId}), but pinned contracts drifted:`,
           );
           for (const d of compareDiffs) {
             console.error(`  - [${d.kind}] ${d.serverKey}: ${d.detail}`);

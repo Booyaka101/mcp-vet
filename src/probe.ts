@@ -32,6 +32,8 @@ import { analyzeSchemaDialect, DialectIssue, isPlainObject } from './schema-dial
 import {
   detectConfigSecretLiteral,
   detectUrlSecretLiterals,
+  inspectPromptMetadata,
+  inspectResourceMetadata,
   inspectToolMetadata,
   redactSecretsInText,
 } from './security';
@@ -99,6 +101,14 @@ export interface ProbeResult {
   toolCount: number;
   /** raw tool definitions returned by tools/list (used by `mcp-vet audit`) */
   tools: unknown[];
+  /** number of prompts returned by prompts/list (0 when unsupported or skipped) */
+  promptCount: number;
+  /** raw prompt definitions returned by prompts/list */
+  prompts: unknown[];
+  /** number of resources and resource templates returned by resources/list + resources/templates/list */
+  resourceCount: number;
+  /** raw resource and resource template definitions */
+  resources: unknown[];
   /** stateless first-request verdict; null = not probed (spec 2025-11-25 or 401 skip) */
   statelessOk: boolean | null;
   /** classic initialize-handshake verdict; null = not attempted */
@@ -2258,6 +2268,8 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
   }
 
   let tools: any[] | null = null;
+  let prompts: unknown[] = [];
+  let resources: unknown[] = [];
   let statelessOk: boolean | null = null;
   let handshakeOk: boolean | null = null;
   let discoverOk: boolean | null = null;
@@ -2325,6 +2337,10 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
         findings,
         toolCount: 0,
         tools: [],
+        promptCount: 0,
+        prompts: [],
+        resourceCount: 0,
+        resources: [],
         statelessOk: null,
         handshakeOk: null,
         discoverOk: null,
@@ -2400,26 +2416,64 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
       if (cl.capabilities) serverCapabilities = cl.capabilities;
     }
 
+    const listParams = opts.specVersion === '2026-07-28' ? { _meta: statelessMeta() } : {};
+    let resourcesListPromise: Promise<JsonRpcResponse> | null = null;
+    const listResourcesOnce = (): Promise<JsonRpcResponse> => {
+      resourcesListPromise ??= conn!.request('resources/list', listParams, opts.timeoutMs);
+      return resourcesListPromise;
+    };
+
     if (opts.apps !== false && tools && conn) {
       const appRes = await inspectProbeApps({
         targetLabel: label,
         tools,
         serverCapabilities,
-        listResources: () =>
-          conn!.request(
-            'resources/list',
-            opts.specVersion === '2026-07-28' ? { _meta: statelessMeta() } : {},
-            opts.timeoutMs,
-          ),
+        listResources: listResourcesOnce,
         readResource: (uri) =>
           conn!.request(
             'resources/read',
-            { uri, ...(opts.specVersion === '2026-07-28' ? { _meta: statelessMeta() } : {}) },
+            { uri, ...listParams },
             opts.timeoutMs,
           ),
       });
       findings.push(...appRes.findings);
       notes.push(...appRes.notes);
+    }
+
+    if (conn) {
+      const fetchList = async (
+        method: string,
+        resultKey: string,
+        call: () => Promise<JsonRpcResponse>,
+      ): Promise<unknown[]> => {
+        try {
+          const resp = await call();
+          if (resp.error) {
+            if (resp.error.code === -32601) {
+              notes.push(`${method}: not implemented (-32601), skipped`);
+            } else {
+              notes.push(
+                `${method}: returned error ${resp.error.code ?? '?'} ${resp.error.message ?? ''}`.trim(),
+              );
+            }
+            return [];
+          }
+          const items = resp.result?.[resultKey];
+          return Array.isArray(items) ? items : [];
+        } catch (err) {
+          notes.push(`${method}: skipped (${(err as Error).message})`);
+          return [];
+        }
+      };
+
+      prompts = await fetchList('prompts/list', 'prompts', () =>
+        conn!.request('prompts/list', listParams, opts.timeoutMs),
+      );
+      const listedResources = await fetchList('resources/list', 'resources', listResourcesOnce);
+      const listedTemplates = await fetchList('resources/templates/list', 'resourceTemplates', () =>
+        conn!.request('resources/templates/list', listParams, opts.timeoutMs),
+      );
+      resources = [...listedResources, ...listedTemplates];
     }
   } finally {
     conn?.close();
@@ -2434,6 +2488,14 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
     }
     if (opts.security !== false) {
       findings.push(...inspectToolMetadata(tool, { targetLabel: label }));
+    }
+  }
+  if (opts.security !== false) {
+    for (const prompt of prompts) {
+      findings.push(...inspectPromptMetadata(prompt, { targetLabel: label }));
+    }
+    for (const resource of resources) {
+      findings.push(...inspectResourceMetadata(resource, { targetLabel: label }));
     }
   }
 
@@ -2472,6 +2534,10 @@ export async function probeServer(target: ProbeTarget, opts: ProbeOptions): Prom
       findings,
       toolCount: tools!.length,
       tools: tools!,
+      promptCount: prompts.length,
+      prompts,
+      resourceCount: resources.length,
+      resources,
       statelessOk,
       handshakeOk,
       discoverOk,

@@ -52,7 +52,7 @@ export async function runAuditCli(argv: string[]): Promise<number> {
   program
     .name('mcp-vet audit')
     .description(
-      'Audit AI-client MCP configurations (Claude Desktop, Cursor, Claude Code, VS Code, Windsurf, Gemini CLI) offline for insecure URLs and plaintext secrets. Pass --probe to opt in to spawning configured servers for live tools/list inspection, cross-server tool shadowing correlation (SEC_CROSS_SERVER_SHADOWING), and SHA-256 tool pinning (--pin / --verify-pins).',
+      'Audit AI-client MCP configurations (Claude Desktop, Cursor, Claude Code, VS Code, VS Code Insiders, Cline, Roo Code, Windsurf, Gemini CLI, OpenAI Codex CLI) offline for insecure URLs and plaintext secrets. Pass --probe to opt in to spawning configured servers for live tools/prompts/resources inspection, cross-server tool shadowing correlation (SEC_CROSS_SERVER_SHADOWING), and SHA-256 tool/prompt/resource pinning (--pin / --verify-pins).',
     )
     .option(
       '--client-config <path>',
